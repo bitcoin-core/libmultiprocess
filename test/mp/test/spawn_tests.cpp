@@ -23,7 +23,6 @@
 #include <sys/wait.h>
 #include <thread>
 #include <tuple>
-#include <unistd.h>
 #include <utility>
 #include <vector>
 
@@ -103,7 +102,7 @@ KJ_TEST("SpawnProcess does not run callback in child")
         std::scoped_lock g{target_mutex};
         return {"true", std::move(connect_info)};
     })};
-    ::close(socket);
+    CloseSocket(socket);
 
     int status{0};
     // Give the child some time to exit. If it does not, terminate it and
