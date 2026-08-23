@@ -276,6 +276,17 @@ KJ_TEST("Call FooInterface methods")
 
     KJ_EXPECT(foo->passFn([]{ return 10; }) == 10);
 
+    // Methods can have several extra parameters, which can be unnamed. The
+    // client passes 2 and 3 to the `CustomBuildExtraParam` overload in order.
+    // They are not sent to the server, where the `CustomReadExtraParam`
+    // overload in `foo-types.h` returns 7 for both, so this returns
+    // 1 + 7 * 10 + 7 * 100.
+    std::vector<int> client_extras;
+    foo->m_context.loop->testing_hook_misc = [&](std::any value) { client_extras.push_back(std::any_cast<int>(value)); };
+    KJ_EXPECT(foo->passExtras(1, 2, 3) == 771);
+    KJ_EXPECT((client_extras == std::vector<int>{2, 3}));
+    foo->m_context.loop->testing_hook_misc = nullptr;
+
     // Recursive async IPC calls
     KJ_EXPECT(foo->passFn([foo]{
         return foo->passFn([]{ return 1; });
