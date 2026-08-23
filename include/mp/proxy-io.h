@@ -33,6 +33,24 @@ namespace mp {
 struct ThreadContext;
 struct Listener;
 
+//! Hook that makes a client call cancelable. clientInvoke calls it once on the
+//! event loop thread, after the request is sent, with a function that cancels
+//! the request, so the hook should not block. If the hook throws, the request
+//! is canceled and the exception is rethrown to the caller. The cancel function
+//! can be called from any thread until the returned guard is destroyed, and it
+//! can be called before the hook returns if the caller already wants to cancel.
+//! clientInvoke destroys the guard before returning, so destroying the guard
+//! must unregister the cancel function and wait for a call to it that is
+//! running on another thread.
+using RegisterCancelFn = kj::Function<kj::Own<void>(kj::Function<void()> cancel)>;
+
+//! Trait that marks a parameter type as cancelable. CustomBuildExtraParam
+//! overloads for a type that sets ClientInvokeContext::register_cancel must
+//! specialize it to true, otherwise clientInvoke doesn't compile the
+//! cancellation code for the method.
+template <typename T>
+inline constexpr bool IsCancelParam = false;
+
 struct InvokeContext
 {
     Connection& connection;
@@ -41,6 +59,17 @@ struct InvokeContext
 struct ClientInvokeContext : InvokeContext
 {
     ThreadContext& thread_context;
+    //! Hook that makes the call cancelable. Build overloads for a type with
+    //! IsCancelParam can set it while building a parameter. If it is set and
+    //! the cancel function is called before the call returns, clientInvoke
+    //! cancels the request and throws.
+    //!
+    //! Canceling returns control to the caller, but doesn't free the server
+    //! thread. If the server method keeps running, because it doesn't have the
+    //! `$Cxx.allowCancellation` annotation or ignores the cancellation, the next
+    //! call from the same client thread runs on the same server thread, so it
+    //! waits until the canceled call returns.
+    std::optional<RegisterCancelFn> register_cancel;
     ClientInvokeContext(Connection& conn, ThreadContext& thread_context)
         : InvokeContext{conn}, thread_context{thread_context}
     {
