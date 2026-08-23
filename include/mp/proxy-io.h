@@ -60,11 +60,11 @@ struct ServerInvokeContext : InvokeContext
     //! results structs if the request is canceled while the worker thread is
     //! reading params (`call_context.getParams()`) or writing results
     //! (`call_context.getResults()`).
-    Lock* cancel_lock{nullptr};
+    Lock* request_lock{nullptr};
     //! For IPC methods that execute asynchronously, not on the event-loop
     //! thread, this is set to true if the IPC call was canceled by the client
     //! or canceled by a disconnection. If the call runs on the event-loop
-    //! thread, it can't be canceled. This should be accessed with cancel_lock
+    //! thread, it can't be canceled. This should be accessed with request_lock
     //! held if it is not null, since in the asynchronous case it is accessed
     //! from multiple threads.
     bool request_canceled{false};
@@ -74,12 +74,12 @@ struct ServerInvokeContext : InvokeContext
     {
     }
 
-    //! Call fn() with cancel_lock released, so the event loop thread can
+    //! Call fn() with request_lock released, so the event loop thread can
     //! handle a cancellation while fn() runs, and reacquire it afterwards.
     //!
     //! Use this for code that can wait for the event loop thread
     //! (EventLoop::sync(), a remote call, destroying a ProxyClient), because
-    //! the event loop thread locks cancel_lock's mutex to cancel the request,
+    //! the event loop thread locks request_lock's mutex to cancel the request,
     //! so waiting for it with the lock held can deadlock. fn() must not access
     //! the request's params or results structs (call_context.getParams() and
     //! getResults()) from this thread, because the event loop thread can free
@@ -92,10 +92,10 @@ struct ServerInvokeContext : InvokeContext
     template <typename Fn>
     decltype(auto) unlocked(Fn&& fn)
     {
-        if (!cancel_lock) return std::forward<Fn>(fn)();
-        cancel_lock->m_lock.unlock();
+        if (!request_lock) return std::forward<Fn>(fn)();
+        request_lock->m_lock.unlock();
         return TryFinally(std::forward<Fn>(fn), [&] {
-            cancel_lock->m_lock.lock();
+            request_lock->m_lock.lock();
             if (request_canceled) throw InterruptException{"canceled"};
         });
     }
