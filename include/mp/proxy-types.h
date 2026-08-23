@@ -584,7 +584,7 @@ struct ServerCall
     template <typename ServerContext, typename... Extra, typename... Args>
     decltype(auto) invoke(ServerContext& server_context, TypeList<Extra...>, Args&&... args) const
     {
-        // Construct the extra parameters before cancel_lock is released below.
+        // Construct the extra parameters before request_lock is released below.
         // CustomReadExtraParam overloads build values from the request being
         // executed, so they need the same protection as normal capnp fields
         // from the event loop deleting request state on cancellation.
@@ -593,7 +593,7 @@ struct ServerCall
                       "Declare extra parameters with $Proxy.extraParam in the Cap'n Proto schema and add a matching "
                       "`CustomReadExtraParam` overload.");
         std::tuple<RemoveCvRef<Extra>...> extra{CustomReadExtraParam(TypeList<RemoveCvRef<Extra>>(), server_context)...};
-        // Release cancel_lock while executing the method, because the method
+        // Release request_lock while executing the method, because the method
         // can take arbitrarily long to return, and the event loop will need the
         // lock itself in on_cancel if the call is canceled. If the call was
         // canceled, unlocked() throws InterruptException afterwards, because
@@ -621,7 +621,7 @@ struct ServerDestroy
     template <typename ServerContext, typename... Args>
     void invoke(ServerContext& server_context, TypeList<>, Args&&... args) const
     {
-        // Release cancel_lock like ServerCall does, because invokeDestroy()
+        // Release request_lock like ServerCall does, because invokeDestroy()
         // waits for the event loop thread, which can be blocked on the lock in
         // on_cancel if the call is canceled.
         server_context.unlocked([&] { server_context.proxy_server.invokeDestroy(std::forward<Args>(args)...); });
