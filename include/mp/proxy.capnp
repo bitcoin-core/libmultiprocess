@@ -85,4 +85,9 @@ struct Context $count(0) {
    callbackThread @1 : Thread;
    # Handle of the client thread that is calling the current method, and that
    # any callbacks made by the server thread should be made on.
+   #
+   # Callbacks made on this thread only run while it is waiting for the
+   # current method call to return. If the client cancels the call and the
+   # server method keeps running, a callback it makes waits until the client
+   # thread makes its next IPC call, and runs during that call.
 }
