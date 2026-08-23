@@ -344,6 +344,7 @@ static void Generate(kj::StringPtr src_prefix,
     cpp_client << "#include <cstring>\n";
     cpp_client << "#include <functional>\n";
     cpp_client << "#include <kj/common.h>\n";
+    cpp_client << "#include <kj/tuple.h>\n";
     cpp_client << "#include <map>\n";
     cpp_client << "#include <mp/proxy.h>\n";
     cpp_client << "#include <mp/proxy-io.h>\n";

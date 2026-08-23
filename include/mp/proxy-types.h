@@ -11,6 +11,7 @@
 #include <optional>
 #include <set>
 #include <typeindex>
+#include <variant>
 #include <vector>
 
 // KJ exception support is required, or exceptions thrown in serverInvoke below go uncaught
@@ -759,6 +760,28 @@ void serverDestroy(Server& server)
     MP_LOG(*server.m_context.loop, Log::Debug) << "IPC server destroy " << CxxTypeName(server);
 }
 
+//! Number of parameters in client parameter T that make the call cancelable.
+template <typename T>
+inline constexpr size_t CancelParamCount = 0;
+
+template <typename... Types>
+inline constexpr size_t CancelParamCount<ClientParam<void, Types...>> = (size_t{IsCancelParam<RemoveCvRef<Types>>} + ... + 0);
+
+//! Cancellation state of a clientInvoke call, used only when the method is
+//! cancelable. It should be accessed only on the event loop thread.
+struct ClientCancelState {
+    //! Points to a kj::Canceler created immediately after the request is sent,
+    //! and only when `register_cancel` is set. It is cleared when the request
+    //! finishes.
+    kj::Canceler* canceler_ptr = nullptr;
+    //! Indicates that the caller requested cancellation. It is set only while
+    //! the request is in flight.
+    bool cancel_requested = false;
+    //! Moved from `ClientInvokeContext::register_cancel`. It is called after
+    //! the request is sent.
+    std::optional<RegisterCancelFn> register_cancel;
+};
+
 //! Entry point called by generated client code that looks like:
 //!
 //! ProxyClient<ClassName>::M0::Result ProxyClient<ClassName>::methodName(M0::Param<0> arg0, M0::Param<1> arg1) {
@@ -794,6 +817,15 @@ void clientInvoke(ProxyClient& proxy_client, const GetRequest& get_request, Fiel
     std::string kj_exception;
     bool done = false;
     const char* disconnected = nullptr;
+    const char* canceled = nullptr;
+
+    // Methods without a cancelable parameter don't compile the cancellation
+    // code below.
+    constexpr size_t cancel_params{(CancelParamCount<RemoveCvRef<FieldObjs>> + ... + 0)};
+    static_assert(cancel_params <= 1, "A method can have at most one cancelable parameter.");
+    constexpr bool cancelable{cancel_params > 0};
+    [[maybe_unused]] std::conditional_t<cancelable, ClientCancelState, std::monostate> cancel_state;
+
     proxy_client.m_context.loop->sync([&]() {
         if (!proxy_client.m_context.connection) {
             const Lock lock(thread_context.waiter->m_mutex);
@@ -814,8 +846,27 @@ void clientInvoke(ProxyClient& proxy_client, const GetRequest& get_request, Fiel
         MP_LOGPLAIN(*proxy_client.m_context.loop, Log::Trace)
             << "send data: " << LogEscape(request.toString(), proxy_client.m_context.loop->m_log_opts.max_chars);
 
-        proxy_client.m_context.loop->m_task_set->add(request.send().then(
+        kj::Promise<::capnp::Response<typename Request::Results>> promise{request.send()};
+
+        // If invoke_context.register_cancel is set, wrap the request promise in
+        // a kj::Canceler so the cancel function registered below can cancel it.
+        [[maybe_unused]] std::conditional_t<cancelable, kj::Own<kj::Canceler>, std::monostate> canceler;
+        if constexpr (cancelable) {
+            if (invoke_context->register_cancel) {
+                canceler = kj::heap<kj::Canceler>();
+                promise = canceler->wrap(kj::mv(promise));
+                cancel_state.canceler_ptr = canceler.get();
+                cancel_state.register_cancel = kj::mv(invoke_context->register_cancel);
+            }
+        } else {
+            // Only parameter types with IsCancelParam make the call cancelable.
+            // A hook set by another parameter type is ignored.
+            assert(!invoke_context->register_cancel);
+        }
+
+        kj::Promise<void> task{promise.then(
             [&](::capnp::Response<typename Request::Results>&& response) {
+                if constexpr (cancelable) cancel_state.canceler_ptr = nullptr;
                 MP_LOGPLAIN(*proxy_client.m_context.loop, Log::Debug)
                     << "{" << thread_context.thread_name << "} IPC client recv "
                     << TypeName<typename Request::Results>();
@@ -832,7 +883,14 @@ void clientInvoke(ProxyClient& proxy_client, const GetRequest& get_request, Fiel
                 thread_context.waiter->m_cv.notify_all();
             },
             [&](const ::kj::Exception& e) {
-                if (e.getType() == ::kj::Exception::Type::DISCONNECTED) {
+                bool cancel_requested{false};
+                if constexpr (cancelable) {
+                    cancel_state.canceler_ptr = nullptr;
+                    cancel_requested = cancel_state.cancel_requested;
+                }
+                if (cancel_requested) {
+                    canceled = "IPC client method call interrupted by cancel.";
+                } else if (e.getType() == ::kj::Exception::Type::DISCONNECTED) {
                     disconnected = "IPC client method call interrupted by disconnect.";
                 } else {
                     kj_exception = kj::str("kj::Exception: ", e).cStr();
@@ -842,14 +900,41 @@ void clientInvoke(ProxyClient& proxy_client, const GetRequest& get_request, Fiel
                 const Lock lock(thread_context.waiter->m_mutex);
                 done = true;
                 thread_context.waiter->m_cv.notify_all();
-            }));
+            })};
+        // Attach the canceler to the task, so it is destroyed after the
+        // continuations above clear canceler_ptr.
+        if constexpr (cancelable) {
+            if (canceler) task = task.attach(kj::mv(canceler));
+        }
+        proxy_client.m_context.loop->m_task_set->add(kj::mv(task));
     });
+
+    // Since the cancel function accesses the cancellation state above,
+    // cancel_guard is declared after it so it is destroyed first.
+    [[maybe_unused]] std::conditional_t<cancelable, kj::Own<void>, std::monostate> cancel_guard;
+    if constexpr (cancelable) {
+        // Register the cancel function after the request is sent.
+        if (cancel_state.register_cancel) {
+            cancel_guard = (*cancel_state.register_cancel)([&] {
+                // The cancel function can run on any thread. Schedule the
+                // cancellation state access on the event loop thread via sync().
+                proxy_client.m_context.loop->sync([&] {
+                    // Do nothing if the request already finished, or if its result is
+                    // already queued and the canceler no longer wraps it.
+                    if (!cancel_state.canceler_ptr || cancel_state.canceler_ptr->isEmpty()) return;
+                    cancel_state.cancel_requested = true;
+                    cancel_state.canceler_ptr->cancel("IPC client method call canceled.");
+                });
+            });
+        }
+    }
 
     Lock lock(thread_context.waiter->m_mutex);
     thread_context.waiter->wait(lock, [&done]() { return done; });
     if (exception) std::rethrow_exception(exception);
     if (!kj_exception.empty()) MP_LOGPLAIN(*proxy_client.m_context.loop, Log::Raise) << kj_exception;
     if (disconnected) MP_LOGPLAIN(*proxy_client.m_context.loop, Log::Raise) << disconnected;
+    if (canceled) MP_LOGPLAIN(*proxy_client.m_context.loop, Log::Raise) << canceled;
 }
 
 //! Invoke callable `fn()` that may return void. If it does return void, replace
