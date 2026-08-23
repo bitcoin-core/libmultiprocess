@@ -675,7 +675,7 @@ KJ_TEST("Calling async IPC method, with server disconnect after cleanup")
     // Use testing_hook_async_request_done to trigger a disconnect from the
     // worker thread after it executes an async request but before it returns.
     // Without the bugfix, the m_on_cancel callback would be called at this
-    // point, accessing the cancel_mutex stack variable that had gone out of
+    // point, accessing the request_mutex stack variable that had gone out of
     // scope.
     TestSetup setup;
     ProxyClient<messages::FooInterface>* foo = setup.client.get();
@@ -719,13 +719,13 @@ KJ_TEST("Destroying ProxyClient<> with destroy method after peer disconnect")
 //! Regression test for a deadlock when the client disconnects after receiving
 //! the destroy() call for a callback parameter, which the server sends when it
 //! destroys the parameter after the method returns. The server used to destroy
-//! it with cancel_lock held, so the worker thread waited for the event loop
+//! it with request_lock held, so the worker thread waited for the event loop
 //! thread to send destroy(), while the event loop thread, handling the
-//! disconnect, waited for cancel_lock in on_cancel. Fixed in
+//! disconnect, waited for request_lock in on_cancel. Fixed in
 //! https://github.com/bitcoin-core/libmultiprocess/pull/406.
 //!
 //! This test reproduces the deadlock itself instead of relying on a check that
-//! cancel_lock is not held, so it keeps covering this case if cancel_lock is
+//! request_lock is not held, so it keeps covering this case if request_lock is
 //! replaced. Limitations: a regression makes it hang instead of fail; it
 //! assumes destroy() is the first request the client starts after the callback
 //! returns; and it only covers a disconnect, not a connected client canceling
@@ -733,7 +733,7 @@ KJ_TEST("Destroying ProxyClient<> with destroy method after peer disconnect")
 //!
 //! call_method calls a server method with a callback that sets `called`. The
 //! method must not take ownership of the callback: a method taking it by value,
-//! like passFn or callbackShared, destroys it itself, after cancel_lock is
+//! like passFn or callbackShared, destroys it itself, after request_lock is
 //! released, so it would not exercise this code. The tests below pass an
 //! interface by reference and a std::function by rvalue reference, which go
 //! through the two PassField overloads that destroy parameters.

@@ -80,11 +80,11 @@ struct ServerInvokeContext : InvokeContext
     //! relies on getParams() and getResults() only returning the params reader
     //! and the results struct initialized on the event loop thread (see the
     //! getResults() call in the mp.Context PassField() in type-context.h).
-    Lock* cancel_lock{nullptr};
+    Lock* request_lock{nullptr};
     //! For IPC methods that execute asynchronously, not on the event-loop
     //! thread, this is set to true if the IPC call was canceled by the client
     //! or canceled by a disconnection. If the call runs on the event-loop
-    //! thread, it can't be canceled. This should be accessed with cancel_lock
+    //! thread, it can't be canceled. This should be accessed with request_lock
     //! held if it is not null, since in the asynchronous case it is accessed
     //! from multiple threads.
     bool request_canceled{false};
@@ -94,10 +94,10 @@ struct ServerInvokeContext : InvokeContext
     {
     }
 
-    //! Call fn() on the event loop thread with cancel_lock released while
+    //! Call fn() on the event loop thread with request_lock released while
     //! waiting (see unlocked()). If the request was canceled, skip fn(), and
     //! unlocked() throws InterruptException afterwards. Checking
-    //! request_canceled on the event loop thread without cancel_lock is safe,
+    //! request_canceled on the event loop thread without request_lock is safe,
     //! because once the request is executing, only the event loop thread sets
     //! it.
     void syncUnlocked(kj::FunctionParam<void()> fn) override
@@ -109,12 +109,12 @@ struct ServerInvokeContext : InvokeContext
         });
     }
 
-    //! Call fn() with cancel_lock released, so the event loop thread can
+    //! Call fn() with request_lock released, so the event loop thread can
     //! handle a cancellation while fn() runs, and reacquire it afterwards.
     //!
     //! Use this for code that can wait for the event loop thread
     //! (EventLoop::sync(), a remote call, destroying a ProxyClient), because
-    //! the event loop thread locks cancel_lock's mutex to cancel the request,
+    //! the event loop thread locks request_lock's mutex to cancel the request,
     //! so waiting for it with the lock held can deadlock. fn() must not access
     //! the request's params or results structs (call_context.getParams() and
     //! getResults()) from this thread, because the event loop thread can free
@@ -127,10 +127,10 @@ struct ServerInvokeContext : InvokeContext
     template <typename Fn>
     decltype(auto) unlocked(Fn&& fn)
     {
-        if (!cancel_lock) return std::forward<Fn>(fn)();
-        cancel_lock->m_lock.unlock();
+        if (!request_lock) return std::forward<Fn>(fn)();
+        request_lock->m_lock.unlock();
         return TryFinally(std::forward<Fn>(fn), [&] {
-            cancel_lock->m_lock.lock();
+            request_lock->m_lock.lock();
             if (request_canceled) throw InterruptException{"canceled"};
         });
     }
@@ -1004,7 +1004,7 @@ struct ThreadContext
 
     //! If this thread is executing an IPC request, the lock that keeps the
     //! event loop thread from freeing the request's params and results while
-    //! this thread is using them (\ref ServerInvokeContext::cancel_lock). The
+    //! this thread is using them (\ref ServerInvokeContext::request_lock). The
     //! event loop thread takes the same mutex when the request is canceled, so
     //! this thread must not wait for the event loop while holding it.
     //! EventLoop::sync() asserts this.
