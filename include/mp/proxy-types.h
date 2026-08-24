@@ -604,16 +604,25 @@ struct ServerCall
         // described in https://github.com/bitcoin/bitcoin/issues/34250 and
         // there could be invalid references to the destroyed Connection object
         // if this continued.
-        return server_context.unlocked([&]() -> decltype(auto) {
-            return std::apply(
-                [&](RemoveCvRef<Extra>&... extra_args) -> decltype(auto) {
-                    return ProxyServerMethodTraits<
-                        typename std::remove_reference_t<decltype(server_context.proxy_server)>::Interface,
-                        typename decltype(server_context.call_context.getParams())::Reads
-                    >::invoke(server_context, std::forward<Args>(args)..., std::move(extra_args)...);
-                },
-                extra);
-        });
+        return TryFinally(
+            [&]() -> decltype(auto) {
+                return server_context.unlocked([&]() -> decltype(auto) {
+                    return std::apply(
+                        [&](RemoveCvRef<Extra>&... extra_args) -> decltype(auto) {
+                            return ProxyServerMethodTraits<
+                                typename std::remove_reference_t<decltype(server_context.proxy_server)>::Interface,
+                                typename decltype(server_context.call_context.getParams())::Reads
+                            >::invoke(server_context, std::forward<Args>(args)..., std::move(extra_args)...);
+                        },
+                        extra);
+                });
+            },
+            [&] {
+                // The method finished and unlocked() reacquired request_lock,
+                // so destroy the callback a CustomReadExtraParam overload set,
+                // if any. This also runs if the method or unlocked() threw.
+                server_context.cancel_fn = nullptr;
+            });
     }
 };
 
