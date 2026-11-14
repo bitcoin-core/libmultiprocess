@@ -10,6 +10,7 @@
 #include <fcntl.h>
 #include <kj/common.h>
 #include <kj/debug.h>
+#include <kj/io.h>
 #include <kj/string-tree.h>
 #include <optional>
 #include <pthread.h>
@@ -174,6 +175,14 @@ void KillAndReapChild(ProcessId pid)
     while (::waitpid(pid, /*status=*/nullptr, /*options=*/0) == -1 && errno == EINTR) {}
 }
 
+//! Call SocketPair() and take ownership of the descriptors, so they are closed
+//! if an exception is thrown before they are released.
+std::array<kj::AutoCloseFd, 2> OwnedSocketPair()
+{
+    const auto fds{SocketPair()};
+    return {kj::AutoCloseFd{fds[0]}, kj::AutoCloseFd{fds[1]}};
+}
+
 } // namespace
 
 // Copied from https://github.com/bitcoin/bitcoin/blob/d3e40af2597/src/util/threadnames.cpp#L21-L36
@@ -251,10 +260,10 @@ std::string LogEscape(const kj::StringTree& string, size_t max_size)
 
 std::tuple<ProcessId, SocketId> SpawnProcess(SpawnConnectInfoToArgsFn&& connect_info_to_args)
 {
-    auto fds{SocketPair()};
+    auto fds{OwnedSocketPair()};
     // Only used for the child to report errors back to the parent, so a one-way
     // pipe would be sufficient, but reuse the existing SocketPair() helper.
-    auto error_fds{SocketPair()};
+    auto error_fds{OwnedSocketPair()};
 
     // Evaluate the callback and build the argv array before forking.
     //
@@ -262,31 +271,27 @@ std::tuple<ProcessId, SocketId> SpawnProcess(SpawnConnectInfoToArgsFn&& connect_
     // locks at fork time. In that case, running code that allocates memory or
     // takes locks in the child between fork() and exec() can deadlock
     // indefinitely. Precomputing arguments in the parent avoids this.
-    const std::vector<std::string> args{connect_info_to_args(std::to_string(fds[0]))};
+    const std::vector<std::string> args{connect_info_to_args(std::to_string(fds[0].get()))};
     const std::vector<char*> argv{MakeArgv(args)};
 
     ProcessId pid = fork();
     if (pid == -1) {
         const int err = errno;
-        (void)close(fds[0]);
-        (void)close(fds[1]);
-        (void)close(error_fds[0]);
-        (void)close(error_fds[1]);
         throw std::system_error(err, std::system_category(), "fork");
     }
+    // The child never runs the AutoCloseFd destructors, because it only
+    // leaves via execvp() or _exit().
+    //
     // Parent process closes the descriptor for socket 0, child closes the
     // descriptor for socket 1. On failure, the parent throws, but the child
     // must _exit(126) (post-fork child must not throw).
-    if (close(fds[pid ? 0 : 1]) != 0) {
+    if (close(pid ? fds[0].release() : fds[1].get()) != 0) {
         const int err = errno;
         if (pid) {
-            (void)close(fds[1]);
-            (void)close(error_fds[0]);
-            (void)close(error_fds[1]);
             KillAndReapChild(pid);
             throw std::system_error(err, std::system_category(), "close");
         }
-        WriteSpawnError(error_fds[0], {.which = SpawnErrorOp::CLOSE, .err = err});
+        WriteSpawnError(error_fds[0].get(), {.which = SpawnErrorOp::CLOSE, .err = err});
         _exit(126);
     }
 
@@ -296,7 +301,7 @@ std::tuple<ProcessId, SocketId> SpawnProcess(SpawnConnectInfoToArgsFn&& connect_
         // do non-fork-safe work here.
         const int maxFd = MaxFd();
         for (int fd = 3; fd < maxFd; ++fd) {
-            if (fd != fds[0] && fd != error_fds[0]) {
+            if (fd != fds[0].get() && fd != error_fds[0].get()) {
                 close(fd);
             }
         }
@@ -306,37 +311,34 @@ std::tuple<ProcessId, SocketId> SpawnProcess(SpawnConnectInfoToArgsFn&& connect_
         // concurrent fork in another thread would leak the descriptor into an
         // unrelated child process (which would not clear it).
         // fcntl is async-signal-safe.
-        const int fds0_flags = fcntl(fds[0], F_GETFD);
-        if (fds0_flags == -1 || fcntl(fds[0], F_SETFD, fds0_flags & ~FD_CLOEXEC) == -1) {
+        const int fds0_flags = fcntl(fds[0].get(), F_GETFD);
+        if (fds0_flags == -1 || fcntl(fds[0].get(), F_SETFD, fds0_flags & ~FD_CLOEXEC) == -1) {
             const int err = errno;
-            WriteSpawnError(error_fds[0], {.which = SpawnErrorOp::FCNTL, .err = err});
+            WriteSpawnError(error_fds[0].get(), {.which = SpawnErrorOp::FCNTL, .err = err});
             _exit(126);
         }
 
         execvp(argv[0], argv.data());
 
         const int err = errno;
-        WriteSpawnError(error_fds[0], {.which = SpawnErrorOp::EXECVP, .err = err});
+        WriteSpawnError(error_fds[0].get(), {.which = SpawnErrorOp::EXECVP, .err = err});
         _exit(127);
     }
 
     // Close the parent's copy of the child's write end.
-    if (close(error_fds[0]) != 0) {
+    if (close(error_fds[0].release()) != 0) {
         const int err = errno;
-        (void)close(error_fds[1]);
-        (void)close(fds[1]);
         KillAndReapChild(pid);
         throw std::system_error(err, std::system_category(), "close");
     }
 
-    const std::optional<SpawnError> error{ReadSpawnResult(error_fds[1])};
-    (void)close(error_fds[1]);
+    const std::optional<SpawnError> error{ReadSpawnResult(error_fds[1].get())};
+    (void)close(error_fds[1].release());
     if (error) {
-        (void)close(fds[1]);
         KillAndReapChild(pid);
         throw std::system_error(error->err, std::system_category(), SpawnErrorName(error->which));
     }
-    return {pid, fds[1]};
+    return {pid, fds[1].release()};
 }
 
 SocketId StartSpawned(const SpawnConnectInfo& connect_info)
@@ -359,16 +361,14 @@ std::array<SocketId, 2> SocketPair()
     int pair[2];
 #ifdef SOCK_CLOEXEC
     KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair));
+    return {pair[0], pair[1]};
 #else
     KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
-    if (fcntl(pair[0], F_SETFD, FD_CLOEXEC) == -1 || fcntl(pair[1], F_SETFD, FD_CLOEXEC) == -1) {
-        const int err = errno;
-        (void)close(pair[0]);
-        (void)close(pair[1]);
-        KJ_FAIL_SYSCALL("fcntl", err);
-    }
+    kj::AutoCloseFd fd0{pair[0]}, fd1{pair[1]};
+    KJ_SYSCALL(fcntl(fd0.get(), F_SETFD, FD_CLOEXEC));
+    KJ_SYSCALL(fcntl(fd1.get(), F_SETFD, FD_CLOEXEC));
+    return {fd0.release(), fd1.release()};
 #endif
-    return {pair[0], pair[1]};
 }
 
 ProcessId StartProcess(const std::vector<std::string>& args)
