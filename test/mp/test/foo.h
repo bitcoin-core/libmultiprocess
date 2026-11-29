@@ -166,6 +166,11 @@ private:
 template <typename Fn>
 StopCallback(const StopToken&, Fn) -> StopCallback<Fn>;
 
+//! Cancelable parameter type whose register_cancel hook throws, see foo-types.h.
+struct ThrowingCancelParam
+{
+};
+
 //! Hash function used to test std::unordered_set with a custom hash.
 struct FooHash
 {
@@ -288,6 +293,8 @@ public:
     int passFn(std::function<int()> fn) { return fn(); }
     int passFnRef(std::function<int()>&& fn) { return fn(); }
     int passExtras(int arg, int first, int second) { return arg + first * 10 + second * 100; }
+    bool passStopToken(StopToken stop_token) { return stop_token.stop_possible(); }
+    void passThrowingCancel(ThrowingCancelParam) {}
     std::vector<FooDataRef> passDataPointers(std::vector<FooDataRef> values) { return values; }
     std::vector<std::unique_ptr<Bar>> listBars(int n)
     {
