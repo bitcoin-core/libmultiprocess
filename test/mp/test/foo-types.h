@@ -127,6 +127,23 @@ int CustomReadExtraParam(TypeList<int>, ServerContext&)
     return 7;
 }
 
+template <>
+inline constexpr bool IsCancelParam<test::ThrowingCancelParam> = true;
+
+//! Make the call cancelable with a register_cancel hook that throws.
+inline void CustomBuildExtraParam(TypeList<test::ThrowingCancelParam>, ClientInvokeContext& invoke_context, test::ThrowingCancelParam&&)
+{
+    invoke_context.register_cancel.emplace([](kj::Function<void()>) -> kj::Own<void> {
+        throw std::runtime_error("register_cancel hook failed");
+    });
+}
+
+template <typename ServerContext>
+test::ThrowingCancelParam CustomReadExtraParam(TypeList<test::ThrowingCancelParam>, ServerContext&)
+{
+    return {};
+}
+
 #ifndef __cpp_lib_jthread
 // FIXME: Remove together with the test::StopToken replacement in foo.h.
 // Overloads for the test::StopToken replacement type, used when the standard
