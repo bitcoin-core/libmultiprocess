@@ -107,7 +107,7 @@ if(MP_ENABLE_IWYU)
   endif()
 endif()
 
-if((MP_ENABLE_CLANG_TIDY OR MP_ENABLE_IWYU) AND DEFINED ENV{NIX_CFLAGS_COMPILE})
+if(MP_ENABLE_IWYU AND DEFINED ENV{NIX_CFLAGS_COMPILE})
   # Workaround for nix from https://gitlab.kitware.com/cmake/cmake/-/issues/20912#note_793338
   #
   # On non-nix systems, compilers find C++ standard library headers in standard
@@ -127,13 +127,11 @@ if((MP_ENABLE_CLANG_TIDY OR MP_ENABLE_IWYU) AND DEFINED ENV{NIX_CFLAGS_COMPILE})
   # standard directories puts them back on every command line, which is what lets
   # the buggy IWYU wrapper find them.
   #
-  # This workaround is temporary:
-  # - clang-tidy only needs it because shell.nix puts the clang package, whose
-  #   clang-tidy is an unwrapped binary that cannot find standard headers, ahead
-  #   of the clang-tools package on PATH. The clang-tools wrapper itself was
-  #   fixed in https://github.com/NixOS/nixpkgs/pull/462747.
-  # - IWYU will stop needing it once its wrapper is fixed the same way (see
-  #   https://github.com/bitcoin-core/libmultiprocess/pull/238#discussion_r3342093865).
+  # The clang-tools wrapper, which provides clang-tidy, had the same bug and was
+  # fixed in https://github.com/NixOS/nixpkgs/pull/462747, so this workaround is
+  # only applied for IWYU, and can be removed once the IWYU wrapper is fixed the
+  # same way (see
+  # https://github.com/bitcoin-core/libmultiprocess/pull/238#discussion_r3342093865).
   set(CMAKE_CXX_STANDARD_INCLUDE_DIRECTORIES ${CMAKE_CXX_IMPLICIT_INCLUDE_DIRECTORIES})
 endif()
 
