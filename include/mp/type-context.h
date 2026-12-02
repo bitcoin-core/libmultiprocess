@@ -8,6 +8,8 @@
 #include <mp/proxy-io.h>
 #include <mp/util.h>
 
+#include <utility>
+
 #include <kj/string.h>
 
 namespace mp {
@@ -146,6 +148,12 @@ auto PassField(Priority<1>, TypeList<>, ServerContext& server_context, const Fn&
             // that access to the event loop thread the same way.
             call_context.getResults();
         });
+        // From here until cancel_lock is released below, the event loop
+        // thread can block on cancel_mutex, so record the lock for the check
+        // in EventLoop::sync(). Restore the previous value afterwards, because
+        // this request can be nested inside another request on the same
+        // thread.
+        Lock* const prev_request_lock{std::exchange(thread_context.request_lock, &cancel_lock)};
 
         // If an entry was inserted into the request_threads map,
         // remove it after calling fn.invoke. If an entry was not
@@ -162,6 +170,7 @@ auto PassField(Priority<1>, TypeList<>, ServerContext& server_context, const Fn&
             // finished and no longer accessing the params or
             // results structs.
             cancel_lock.m_lock.unlock();
+            thread_context.request_lock = prev_request_lock;
             // Erase the request_threads entry on the event loop
             // thread with loop->sync(), so if the connection is
             // broken there is not a race between this thread and

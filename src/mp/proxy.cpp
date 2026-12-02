@@ -30,6 +30,7 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -290,6 +291,11 @@ void EventLoop::sync(kj::FunctionParam<void()> fn)
         fn();
         return;
     }
+    // Waiting for the event loop while holding a request lock can deadlock,
+    // because the event loop takes the same lock when the request is canceled
+    // (see ThreadContext::request_lock).
+    const Lock* request_lock{CurrentThread().request_lock};
+    assert(!request_lock || !request_lock->m_lock.owns_lock());
     // fn throwing is never expected. If it does happen, the caller of
     // EventLoop::sync() will return without any indication of failure, which
     // will likely cause other bugs. Log the error and continue.
