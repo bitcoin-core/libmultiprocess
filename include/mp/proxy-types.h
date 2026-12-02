@@ -322,11 +322,21 @@ decltype(auto) ReadList(TypeList<LocalType>, InvokeContext& invoke_context, Inpu
     return read_dest.update([&](auto& value) {
         auto data = input.get();
         init(value, data.size());
-        for (auto item : data) {
+        auto read_item{[&](auto&& item) {
             ReadField(TypeList<LocalType>(), invoke_context, Make<ValueField>(item),
                       ReadDestEmplace(TypeList<LocalType>(), [&emplace, &value](auto&&... args) -> decltype(auto) {
                           return emplace(value, std::forward<decltype(args)>(args)...);
                       }));
+        }};
+        if constexpr (std::is_base_of_v<::capnp::Capability::Client, std::remove_cvref_t<decltype(data[0])>>) {
+            // Iterating over a list of capabilities reads them, so read each
+            // one on the event loop thread (see GetCapability()).
+            for (unsigned int i = 0; i < data.size(); ++i) {
+                struct Item { decltype(data)& list; unsigned int index; auto get() const { return list[index]; } };
+                read_item(GetCapability(invoke_context, Item{data, i}));
+            }
+        } else {
+            for (auto item : data) read_item(item);
         }
     });
 }
@@ -335,6 +345,30 @@ template <typename LocalType, typename Value, typename Output>
 void CustomBuildField(TypeList<LocalType>, Priority<0>, InvokeContext& invoke_context, Value&& value, Output&& output)
 {
     output.set(BuildPrimitive(invoke_context, std::forward<Value>(value), TypeList<decltype(output.get())>()));
+}
+
+//! Call fn(), which invokes a server method, then destroy the method's
+//! parameter by resetting `param`, with cancel_lock released. Destroy it the
+//! same way if fn() throws.
+//!
+//! Parameters can own ProxyClient objects: directly for interface and callback
+//! reference parameters, or indirectly, for example through a std::unique_ptr
+//! to an interface or a std::function wrapping a callback. ~ProxyClientBase
+//! calls the remote destroy() method, if the interface has one, and then
+//! EventLoop::sync(), both of which wait for the event loop thread. If the
+//! client disconnects or cancels the request at that point, the event loop
+//! thread runs on_cancel, which locks cancel_lock's mutex, so holding
+//! cancel_lock here would leave each thread waiting for the other.
+//!
+//! Releasing the lock is safe because destroying the parameter does not access
+//! the request's params or results structs: the parameter only holds values
+//! already read from them. If the request is canceled meanwhile, unlocked()
+//! throws InterruptException afterwards, so the caller does not access them
+//! either.
+template <typename ServerContext, typename Param, typename Fn>
+void InvokeThenDestroy(ServerContext& server_context, Param& param, Fn&& fn)
+{
+    TryFinally(std::forward<Fn>(fn), [&] { server_context.unlocked([&] { param.reset(); }); });
 }
 
 //! PassField override for callable interface reference arguments.
@@ -351,8 +385,8 @@ auto PassField(Priority<1>, TypeList<LocalType&>, ServerContext& server_context,
     const auto& params = server_context.call_context.getParams();
     const auto& input = Make<StructField, Accessor>(params);
     using Interface = typename Decay<decltype(input.get())>::Calls;
-    auto param = std::make_unique<ProxyClient<Interface>>(input.get(), server_context.proxy_server.m_context.connection, false);
-    fn.invoke(server_context, std::forward<Args>(args)..., *param);
+    auto param = std::make_unique<ProxyClient<Interface>>(GetCapability(server_context, input), server_context.proxy_server.m_context.connection, false);
+    InvokeThenDestroy(server_context, param, [&] { fn.invoke(server_context, std::forward<Args>(args)..., *param); });
 }
 
 template <typename... Args>
@@ -405,10 +439,12 @@ void PassField(Priority<0>, TypeList<LocalType>, ServerContext& server_context, 
     } else {
         if (!param) param.emplace();
     }
-    fn.invoke(server_context, std::forward<Args>(args)..., static_cast<LocalType&&>(*param));
-    auto&& results = server_context.call_context.getResults();
-    MaybeBuildField(std::integral_constant<bool, Accessor::out>(), TypeList<LocalType>(), invoke_context,
-        Make<StructField, Accessor>(results), *param);
+    InvokeThenDestroy(server_context, param, [&] {
+        fn.invoke(server_context, std::forward<Args>(args)..., static_cast<LocalType&&>(*param));
+        auto&& results = server_context.call_context.getResults();
+        MaybeBuildField(std::integral_constant<bool, Accessor::out>(), TypeList<LocalType>(), invoke_context,
+            Make<StructField, Accessor>(results), *param);
+    });
 }
 
 //! Default PassField implementation for count(0) arguments, calling ReadField/BuildField
@@ -546,37 +582,22 @@ struct ServerCall
     template <typename ServerContext, typename... Args>
     decltype(auto) invoke(ServerContext& server_context, TypeList<>, Args&&... args) const
     {
-        // If cancel_lock is set, release it while executing the method, and
-        // reacquire it afterwards. The lock is needed to prevent params and
-        // response structs from being deleted by the event loop thread if the
-        // request is canceled, so it is only needed before and after method
-        // execution. It is important to release the lock during execution
-        // because the method can take arbitrarily long to return and the event
-        // loop will need the lock itself in on_cancel if the call is canceled.
-        if (server_context.cancel_lock) server_context.cancel_lock->m_lock.unlock();
-        return TryFinally(
-            [&]() -> decltype(auto) {
-                return ProxyServerMethodTraits<
-                    typename std::remove_reference_t<decltype(server_context.proxy_server)>::Interface,
-                    typename decltype(server_context.call_context.getParams())::Reads
-                >::invoke(server_context, std::forward<Args>(args)...);
-            },
-            [&] {
-                if (server_context.cancel_lock) server_context.cancel_lock->m_lock.lock();
-                // If the IPC request was canceled, throw InterruptException
-                // because there is no point continuing and trying to fill the
-                // call_context.getResults() struct. It's also important to stop
-                // executing because the connection may have been destroyed as
-                // described in https://github.com/bitcoin/bitcoin/issues/34250
-                // and there could be invalid references to the destroyed
-                // Connection object if this continued.
-                // If the IPC method itself threw an exception, the
-                // InterruptException thrown below will take precedence over it.
-                // Since the call has been canceled that exception can't be
-                // returned to the caller, so it needs to be discarded like
-                // other result values.
-                if (server_context.request_canceled) throw InterruptException{"canceled"};
-            });
+        // Release cancel_lock while executing the method, because the method
+        // can take arbitrarily long to return, and the event loop will need the
+        // lock itself in on_cancel if the call is canceled. If the call was
+        // canceled, unlocked() throws InterruptException afterwards, because
+        // there is no point continuing and trying to fill the
+        // call_context.getResults() struct. It's also important to stop
+        // executing because the connection may have been destroyed as
+        // described in https://github.com/bitcoin/bitcoin/issues/34250 and
+        // there could be invalid references to the destroyed Connection object
+        // if this continued.
+        return server_context.unlocked([&]() -> decltype(auto) {
+            return ProxyServerMethodTraits<
+                typename std::remove_reference_t<decltype(server_context.proxy_server)>::Interface,
+                typename decltype(server_context.call_context.getParams())::Reads
+            >::invoke(server_context, std::forward<Args>(args)...);
+        });
     }
 };
 
@@ -585,7 +606,10 @@ struct ServerDestroy
     template <typename ServerContext, typename... Args>
     void invoke(ServerContext& server_context, TypeList<>, Args&&... args) const
     {
-        server_context.proxy_server.invokeDestroy(std::forward<Args>(args)...);
+        // Release cancel_lock like ServerCall does, because invokeDestroy()
+        // waits for the event loop thread, which can be blocked on the lock in
+        // on_cancel if the call is canceled.
+        server_context.unlocked([&] { server_context.proxy_server.invokeDestroy(std::forward<Args>(args)...); });
     }
 };
 
