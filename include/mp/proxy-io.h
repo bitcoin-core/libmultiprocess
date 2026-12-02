@@ -34,6 +34,14 @@ struct Listener;
 
 struct InvokeContext
 {
+    explicit InvokeContext(Connection& connection) : connection{connection} {}
+    virtual ~InvokeContext() = default;
+
+    //! Call fn() on the event loop thread, for code that has to run there,
+    //! like GetCapability(). ServerInvokeContext overrides this, because server
+    //! code reads params and builds results on worker threads.
+    virtual void syncUnlocked(kj::FunctionParam<void()> fn);
+
     Connection& connection;
 };
 
@@ -71,6 +79,21 @@ struct ServerInvokeContext : InvokeContext
     ServerInvokeContext(ProxyServer& proxy_server, CallContext& call_context, int req)
         : InvokeContext{*proxy_server.m_context.connection}, proxy_server{proxy_server}, call_context{call_context}, req{req}
     {
+    }
+
+    //! Call fn() on the event loop thread with cancel_lock released while
+    //! waiting (see unlocked()). If the request was canceled, skip fn(), and
+    //! unlocked() throws InterruptException afterwards. Checking
+    //! request_canceled on the event loop thread without cancel_lock is safe,
+    //! because once the request is executing, only the event loop thread sets
+    //! it.
+    void syncUnlocked(kj::FunctionParam<void()> fn) override
+    {
+        unlocked([&] {
+            proxy_server.m_context.loop->sync([&] {
+                if (!request_canceled) fn();
+            });
+        });
     }
 
     //! Call fn() with cancel_lock released, so the event loop thread can
@@ -576,6 +599,32 @@ public:
     //! connection is destroyed.
     CleanupList m_sync_cleanup_fns;
 };
+
+//! Read a capability from a Cap'n Proto field on the event loop thread.
+//!
+//! Reading a capability adds a reference to its ClientHook, and ClientHook
+//! reference counts are not atomic. The event loop thread updates the same
+//! counts when other messages refer to the capability, when it is released, and
+//! when the connection is closed, so reading it on another thread is a data
+//! race that could free the ClientHook while it is still in use.
+template <typename Input>
+auto GetCapability(InvokeContext& invoke_context, Input&& input)
+{
+    using Client = std::remove_cvref_t<decltype(input.get())>;
+    if constexpr (std::is_lvalue_reference_v<decltype(input.get())>) {
+        // The input holds a client that was already read from the message, for
+        // example a ValueField from ReadList(), which reads capability list
+        // items with GetCapability().
+        return Client{kj::mv(input.get())};
+    } else {
+        std::optional<Client> client;
+        invoke_context.syncUnlocked([&] { client.emplace(input.get()); });
+        // If the request was canceled, syncUnlocked() threw InterruptException
+        // instead of returning without setting client.
+        assert(client);
+        return kj::mv(*client);
+    }
+}
 
 //! Vat id for server side of connection. Required argument to RpcSystem::bootStrap()
 //!

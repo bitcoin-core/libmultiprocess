@@ -322,11 +322,21 @@ decltype(auto) ReadList(TypeList<LocalType>, InvokeContext& invoke_context, Inpu
     return read_dest.update([&](auto& value) {
         auto data = input.get();
         init(value, data.size());
-        for (auto item : data) {
+        auto read_item{[&](auto&& item) {
             ReadField(TypeList<LocalType>(), invoke_context, Make<ValueField>(item),
                       ReadDestEmplace(TypeList<LocalType>(), [&emplace, &value](auto&&... args) -> decltype(auto) {
                           return emplace(value, std::forward<decltype(args)>(args)...);
                       }));
+        }};
+        if constexpr (std::is_base_of_v<::capnp::Capability::Client, std::remove_cvref_t<decltype(data[0])>>) {
+            // Iterating over a list of capabilities reads them, so read each
+            // one on the event loop thread (see GetCapability()).
+            for (unsigned int i = 0; i < data.size(); ++i) {
+                struct Item { decltype(data)& list; unsigned int index; auto get() const { return list[index]; } };
+                read_item(GetCapability(invoke_context, Item{data, i}));
+            }
+        } else {
+            for (auto item : data) read_item(item);
         }
     });
 }
@@ -375,7 +385,7 @@ auto PassField(Priority<1>, TypeList<LocalType&>, ServerContext& server_context,
     const auto& params = server_context.call_context.getParams();
     const auto& input = Make<StructField, Accessor>(params);
     using Interface = typename Decay<decltype(input.get())>::Calls;
-    auto param = std::make_unique<ProxyClient<Interface>>(input.get(), server_context.proxy_server.m_context.connection, false);
+    auto param = std::make_unique<ProxyClient<Interface>>(GetCapability(server_context, input), server_context.proxy_server.m_context.connection, false);
     InvokeThenDestroy(server_context, param, [&] { fn.invoke(server_context, std::forward<Args>(args)..., *param); });
 }
 
