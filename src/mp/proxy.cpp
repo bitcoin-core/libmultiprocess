@@ -285,6 +285,11 @@ void EventLoop::loop()
     m_cv.notify_all();
 }
 
+void InvokeContext::syncUnlocked(kj::FunctionParam<void()> fn)
+{
+    connection.m_loop->sync(fn);
+}
+
 void EventLoop::sync(kj::FunctionParam<void()> fn)
 {
     if (std::this_thread::get_id() == m_thread_id) {
