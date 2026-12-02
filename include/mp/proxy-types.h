@@ -570,7 +570,10 @@ struct ServerDestroy
     template <typename ServerContext, typename... Args>
     void invoke(ServerContext& server_context, TypeList<>, Args&&... args) const
     {
-        server_context.proxy_server.invokeDestroy(std::forward<Args>(args)...);
+        // Release cancel_lock like ServerCall does, because invokeDestroy()
+        // waits for the event loop thread, which can be blocked on the lock in
+        // on_cancel if the call is canceled.
+        server_context.unlocked([&] { server_context.proxy_server.invokeDestroy(std::forward<Args>(args)...); });
     }
 };
 
