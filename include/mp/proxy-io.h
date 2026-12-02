@@ -864,6 +864,14 @@ struct ThreadContext
     //! which could deadlock the thread.
     bool loop_thread = false;
 
+    //! If this thread is executing an IPC request, the lock that keeps the
+    //! event loop thread from freeing the request's params and results while
+    //! this thread is using them (\ref ServerInvokeContext::cancel_lock). The
+    //! event loop thread takes the same mutex when the request is canceled, so
+    //! this thread must not wait for the event loop while holding it.
+    //! EventLoop::sync() asserts this.
+    Lock* request_lock = nullptr;
+
     //! Destructor which destroys the thread maps, coordinating with event
     //! loop threads that remove entries from them concurrently when
     //! connections are broken (see the code comment).
