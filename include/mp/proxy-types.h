@@ -337,6 +337,30 @@ void CustomBuildField(TypeList<LocalType>, Priority<0>, InvokeContext& invoke_co
     output.set(BuildPrimitive(invoke_context, std::forward<Value>(value), TypeList<decltype(output.get())>()));
 }
 
+//! Call fn(), which invokes a server method, then destroy the method's
+//! parameter by resetting `param`, with cancel_lock released. Destroy it the
+//! same way if fn() throws.
+//!
+//! Parameters can own ProxyClient objects: directly for interface and callback
+//! reference parameters, or indirectly, for example through a std::unique_ptr
+//! to an interface or a std::function wrapping a callback. ~ProxyClientBase
+//! calls the remote destroy() method, if the interface has one, and then
+//! EventLoop::sync(), both of which wait for the event loop thread. If the
+//! client disconnects or cancels the request at that point, the event loop
+//! thread runs on_cancel, which locks cancel_lock's mutex, so holding
+//! cancel_lock here would leave each thread waiting for the other.
+//!
+//! Releasing the lock is safe because destroying the parameter does not access
+//! the request's params or results structs: the parameter only holds values
+//! already read from them. If the request is canceled meanwhile, unlocked()
+//! throws InterruptException afterwards, so the caller does not access them
+//! either.
+template <typename ServerContext, typename Param, typename Fn>
+void InvokeThenDestroy(ServerContext& server_context, Param& param, Fn&& fn)
+{
+    TryFinally(std::forward<Fn>(fn), [&] { server_context.unlocked([&] { param.reset(); }); });
+}
+
 //! PassField override for callable interface reference arguments.
 template <typename Accessor, typename LocalType, typename ServerContext, typename Fn, typename... Args>
 auto PassField(Priority<1>, TypeList<LocalType&>, ServerContext& server_context, Fn&& fn, Args&&... args)
@@ -352,7 +376,7 @@ auto PassField(Priority<1>, TypeList<LocalType&>, ServerContext& server_context,
     const auto& input = Make<StructField, Accessor>(params);
     using Interface = typename Decay<decltype(input.get())>::Calls;
     auto param = std::make_unique<ProxyClient<Interface>>(input.get(), server_context.proxy_server.m_context.connection, false);
-    fn.invoke(server_context, std::forward<Args>(args)..., *param);
+    InvokeThenDestroy(server_context, param, [&] { fn.invoke(server_context, std::forward<Args>(args)..., *param); });
 }
 
 template <typename... Args>
@@ -405,10 +429,12 @@ void PassField(Priority<0>, TypeList<LocalType>, ServerContext& server_context, 
     } else {
         if (!param) param.emplace();
     }
-    fn.invoke(server_context, std::forward<Args>(args)..., static_cast<LocalType&&>(*param));
-    auto&& results = server_context.call_context.getResults();
-    MaybeBuildField(std::integral_constant<bool, Accessor::out>(), TypeList<LocalType>(), invoke_context,
-        Make<StructField, Accessor>(results), *param);
+    InvokeThenDestroy(server_context, param, [&] {
+        fn.invoke(server_context, std::forward<Args>(args)..., static_cast<LocalType&&>(*param));
+        auto&& results = server_context.call_context.getResults();
+        MaybeBuildField(std::integral_constant<bool, Accessor::out>(), TypeList<LocalType>(), invoke_context,
+            Make<StructField, Accessor>(results), *param);
+    });
 }
 
 //! Default PassField implementation for count(0) arguments, calling ReadField/BuildField
