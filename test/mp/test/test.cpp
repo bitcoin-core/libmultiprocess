@@ -1137,8 +1137,15 @@ static void SetMiscHook(EventLoop& loop, std::string_view tag, std::function<voi
 //! Return whether the file descriptor is closed.
 static bool IsClosed(SocketId fd)
 {
+#ifndef WIN32
     errno = 0;
     return fcntl(fd, F_GETFD) == -1 && errno == EBADF;
+#else
+    int type;
+    int size{sizeof(type)};
+    return getsockopt(fd, SOL_SOCKET, SO_TYPE, reinterpret_cast<char*>(&type), &size) == SOCKET_ERROR &&
+           WSAGetLastError() == WSAENOTSOCK;
+#endif
 }
 
 KJ_TEST("EventLoop::sync rethrows callback exceptions in the calling thread")
