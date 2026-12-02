@@ -600,7 +600,7 @@ static void Generate(kj::StringPtr src_prefix,
                     client_invoke << AccessorType(base_name, field) << ">(";
 
                     if (field.retval) {
-                        client_invoke << "result";
+                        client_invoke << "_result";
                     } else {
                         client_invoke << fwd_args.str();
                     }
@@ -630,11 +630,11 @@ static void Generate(kj::StringPtr src_prefix,
                            << "::Result ProxyClient<" << message_namespace << "::" << node_name << ">::" << method_name
                            << "(" << super_str << client_args.str() << ") {\n";
                 if (fields.has_result) {
-                    def_client << "    typename M" << method_ordinal << "::Result result;\n";
+                    def_client << "    typename M" << method_ordinal << "::Result _result;\n";
                 }
                 def_client << "    clientInvoke(" << self_str << ", &" << message_namespace << "::" << node_name
                            << "::Client::" << method_name << "Request" << client_invoke.str() << ");\n";
-                if (fields.has_result) def_client << "    return result;\n";
+                if (fields.has_result) def_client << "    return _result;\n";
                 def_client << "}\n";
 
                 server << "    kj::Promise<void> " << method_name << "(" << Cap(method_name)
