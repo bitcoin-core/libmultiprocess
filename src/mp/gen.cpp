@@ -42,6 +42,7 @@ constexpr uint64_t COUNT_ANNOTATION_ID = 0xd02682b319f69b38ull;     // From prox
 constexpr uint64_t EXCEPTION_ANNOTATION_ID = 0x996a183200992f88ull; // From proxy.capnp
 constexpr uint64_t NAME_ANNOTATION_ID = 0xb594888f63f4dbb9ull;      // From proxy.capnp
 constexpr uint64_t SKIP_ANNOTATION_ID = 0x824c08b82695d8ddull;      // From proxy.capnp
+constexpr uint64_t RETVAL_ANNOTATION_ID = 0xa0a79000954f12d1ull;     // From proxy.capnp
 
 template <typename Reader>
 static bool AnnotationExists(const Reader& reader, uint64_t id)
@@ -161,8 +162,12 @@ struct FieldList
             field.result_is_set = true;
         }
 
-        if (!param && field_name == kj::StringPtr{"result"}) {
+
+        const bool is_retval = !param && (field_name == kj::StringPtr{"result"} || AnnotationExists(schema_field.getProto(), RETVAL_ANNOTATION_ID));
+        if (is_retval) {
             field.retval = true;
+            // Can't have 2 results returned from a single method
+            if (has_result) throw std::runtime_error("Multiple return value fields");
             has_result = true;
         }
 
@@ -595,7 +600,7 @@ static void Generate(kj::StringPtr src_prefix,
                     client_invoke << AccessorType(base_name, field) << ">(";
 
                     if (field.retval) {
-                        client_invoke << field_name;
+                        client_invoke << "_result";
                     } else {
                         client_invoke << fwd_args.str();
                     }
@@ -625,11 +630,11 @@ static void Generate(kj::StringPtr src_prefix,
                            << "::Result ProxyClient<" << message_namespace << "::" << node_name << ">::" << method_name
                            << "(" << super_str << client_args.str() << ") {\n";
                 if (fields.has_result) {
-                    def_client << "    typename M" << method_ordinal << "::Result result;\n";
+                    def_client << "    typename M" << method_ordinal << "::Result _result;\n";
                 }
                 def_client << "    clientInvoke(" << self_str << ", &" << message_namespace << "::" << node_name
                            << "::Client::" << method_name << "Request" << client_invoke.str() << ");\n";
-                if (fields.has_result) def_client << "    return result;\n";
+                if (fields.has_result) def_client << "    return _result;\n";
                 def_client << "}\n";
 
                 server << "    kj::Promise<void> " << method_name << "(" << Cap(method_name)

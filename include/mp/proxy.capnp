@@ -40,6 +40,10 @@ annotation name(field, method): Text;
 annotation skip(field): Void;
 # Synonym for count(0).
 
+annotation retval(param): Void;
+# Mark a result field as the C++ method return value. Alternative to naming
+# the field "result".
+
 interface ThreadMap $count(0) {
     # Interface letting clients control which thread a method call should
     # execute on. Clients create and name threads and pass the thread handle as
