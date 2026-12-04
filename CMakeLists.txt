@@ -118,6 +118,7 @@ endif()
 
 include("cmake/compat_config.cmake")
 include("cmake/pthread_checks.cmake")
+include("cmake/capnp_generate_cpp.cmake")
 include(GNUInstallDirs)
 
 # Set MP_INCLUDE_DIR as a global property so target_capnp_sources function can
@@ -139,14 +140,6 @@ set_property(DIRECTORY PROPERTY INCLUDE_DIRECTORIES "")
 # Generated C++ preprocessor defines
 configure_file(include/mp/config.h.in "${CMAKE_CURRENT_BINARY_DIR}/include/mp/config.h")
 
-# Generated C++ Capn'Proto schema files
-capnp_generate_cpp(MP_PROXY_SRCS MP_PROXY_HDRS include/mp/proxy.capnp)
-set_source_files_properties("${MP_PROXY_SRCS}" PROPERTIES SKIP_LINTING TRUE) # Ignored before cmake 3.27
-# Build-graph node for generated headers. This lets targets that include
-# the headers order themselves after generation without depending on the
-# library target that also uses them.
-add_custom_target(mp_headers DEPENDS ${MP_PROXY_HDRS})
-
 # util library
 add_library(mputil OBJECT src/mp/util.cpp)
 target_include_directories(mputil PRIVATE
@@ -156,7 +149,6 @@ target_link_libraries(mputil PUBLIC CapnProto::kj)
 
 # libmultiprocess.a runtime library
 set(MP_PUBLIC_HEADERS
-  ${MP_PROXY_HDRS}
   include/mp/proxy-io.h
   include/mp/proxy-types.h
   include/mp/proxy.h
@@ -185,11 +177,14 @@ set(MP_PUBLIC_HEADERS
   include/mp/util.h
   include/mp/version.h)
 add_library(multiprocess STATIC
-  ${MP_PROXY_SRCS}
   ${MP_PUBLIC_HEADERS}
   src/mp/proxy.cpp
   $<TARGET_OBJECTS:mputil>)
 add_library(Libmultiprocess::multiprocess ALIAS multiprocess)
+# Generated C++ Cap'n Proto schema files, and an mp_headers target that
+# generates the header only.
+mp_capnp_generate_cpp(TARGET multiprocess HEADERS_TARGET mp_headers
+  HEADERS MP_PROXY_HDRS SCHEMAS include/mp/proxy.capnp)
 target_include_directories(multiprocess PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/include>
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -199,7 +194,7 @@ target_link_libraries(multiprocess PUBLIC CapnProto::capnp-rpc)
 target_link_libraries(multiprocess PUBLIC CapnProto::kj)
 target_link_libraries(multiprocess PUBLIC CapnProto::kj-async)
 set_target_properties(multiprocess PROPERTIES
-    PUBLIC_HEADER "${MP_PUBLIC_HEADERS}")
+    PUBLIC_HEADER "${MP_PROXY_HDRS};${MP_PUBLIC_HEADERS}")
 install(TARGETS multiprocess EXPORT LibTargets
   ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR} COMPONENT lib
   PUBLIC_HEADER DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/mp COMPONENT lib)
