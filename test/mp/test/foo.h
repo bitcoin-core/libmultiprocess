@@ -147,6 +147,12 @@ public:
         for (int i = 0; i < n; ++i) result.push_back(std::make_unique<SimpleBar>(i));
         return result;
     }
+    int sumBars(std::vector<std::unique_ptr<Bar>> bars)
+    {
+        int sum{0};
+        for (auto& bar : bars) sum += bar->value();
+        return sum;
+    }
     std::shared_ptr<FooCallback> m_callback;
     void callFn() { assert(m_fn); m_fn(); }
     void callFnAsync() { assert(m_fn); m_fn(); }

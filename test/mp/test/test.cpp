@@ -298,6 +298,14 @@ KJ_TEST("Call FooInterface methods")
         KJ_REQUIRE(bars[i] != nullptr);
         KJ_EXPECT(bars[i]->value() == i);
     }
+
+    // Test passing vector<unique_ptr<interface>> to the server. This exercises
+    // ReadList with interface element types, which reads each list item on the
+    // event loop thread with GetCapability().
+    std::vector<std::unique_ptr<Bar>> sum_bars;
+    sum_bars.push_back(std::make_unique<SimpleBar>(1));
+    sum_bars.push_back(std::make_unique<SimpleBar>(2));
+    KJ_EXPECT(foo->sumBars(std::move(sum_bars)) == 3);
 }
 
 KJ_TEST("Call IPC method after client connection is closed")

@@ -42,6 +42,7 @@ interface FooInterface $Proxy.wrap("mp::test::FooImplementation") {
     callbackFlat @27 (context :Proxy.Context, callback :FlatCallback, arg: Int32) -> (result :Int32);
     addNamedOut @28 (a :Int32, b :Int32) -> (sum :Int32 $Proxy.retval);
     addResultParam @29 (result :Int32, b :Int32) -> (sum :Int32 $Proxy.retval);
+    sumBars @30 (context :Proxy.Context, bars :List(BarInterface)) -> (result :Int32);
 }
 
 interface FooInit $Proxy.wrap("mp::test::FooInit") {
