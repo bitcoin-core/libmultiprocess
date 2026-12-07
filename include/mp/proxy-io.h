@@ -67,6 +67,15 @@ struct ServerInvokeContext : InvokeContext
     //! results structs if the request is canceled while the worker thread is
     //! reading params (`call_context.getParams()`) or writing results
     //! (`call_context.getResults()`).
+    //!
+    //! The worker thread reads params and writes results itself, instead of
+    //! passing C++ values to and from the event loop thread, so converting
+    //! large values between Cap'n Proto and C++ does not run on the event loop
+    //! thread and delay I/O for every other connection. Cap'n Proto documents
+    //! CallContext methods as callable only on the event loop thread, so this
+    //! relies on getParams() and getResults() only returning the params reader
+    //! and the results struct initialized on the event loop thread (see the
+    //! getResults() call in the mp.Context PassField() in type-context.h).
     Lock* cancel_lock{nullptr};
     //! For IPC methods that execute asynchronously, not on the event-loop
     //! thread, this is set to true if the IPC call was canceled by the client
