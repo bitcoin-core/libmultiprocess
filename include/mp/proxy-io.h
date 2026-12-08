@@ -657,27 +657,30 @@ ProxyClientBase<Interface, Impl>::ProxyClientBase(typename Interface::Client cli
         });
     }
     });
-    // If construct() fails, run the cleanup functions before rethrowing,
-    // because ~ProxyClientBase will not run for an object whose constructor
-    // threw, and the connection would otherwise be leaked.
+    // If construct() or registering the disconnect handler fails, run the
+    // cleanup functions before rethrowing, because ~ProxyClientBase will not
+    // run for an object whose constructor threw. Otherwise the connection
+    // would be leaked, and m_client would be released on this thread instead
+    // of the event loop thread.
     try {
         Sub::construct(*this);
+
+        // If this client owns the connection, delete the connection on disconnect.
+        if (destroy_connection) {
+            m_context.loop->sync([&] {
+                EventLoop& loop = *m_context.loop;
+                if (loop.testing_hook_misc) loop.testing_hook_misc("client on disconnect");
+                Connection* connection = m_context.connection;
+                connection->onDisconnect([&loop, connection] {
+                    MP_LOG(loop, Log::Warning) << "IPC client: unexpected network disconnect.";
+                    delete connection;
+                });
+            });
+        }
     } catch (...) {
-        MP_LOG(*m_context.loop, Log::Debug) << "Cleaning up " << CxxTypeName(*this) << " " << this << " after construct() failure";
+        MP_LOG(*m_context.loop, Log::Debug) << "Cleaning up " << CxxTypeName(*this) << " " << this << " after constructor failure";
         CleanupRun(m_context.cleanup_fns);
         throw;
-    }
-
-    // If this client owns the connection, delete the connection on disconnect.
-    if (destroy_connection) {
-        m_context.loop->sync([&] {
-            EventLoop& loop = *m_context.loop;
-            Connection* connection = m_context.connection;
-            connection->onDisconnect([&loop, connection] {
-                MP_LOG(loop, Log::Warning) << "IPC client: unexpected network disconnect.";
-                delete connection;
-            });
-        });
     }
 }
 

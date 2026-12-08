@@ -35,12 +35,15 @@
 #include <mp/util.h>
 #include <mp/version.h>
 #include <optional>
+#include <poll.h>
 #include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <sys/types.h>
 #include <thread>
 #include <type_traits>
+#include <unistd.h>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -863,6 +866,50 @@ KJ_TEST("onDisconnect handler does not run after the connection is destroyed")
     // run after the connection was destroyed.
     KJ_EXPECT(handler_ran);
     KJ_EXPECT(!handler_ran_after_destroy);
+}
+
+KJ_TEST("Connection is deleted when registering the client disconnect handler throws")
+{
+    // A client that owns its connection registers a disconnect handler inside
+    // EventLoop::sync after construct() returns. If that throws, for example
+    // with std::bad_alloc, ~ProxyClientBase does not run for an object whose
+    // constructor threw, so the constructor needs to run the cleanup functions
+    // itself, or the connection is leaked and its socket stays open.
+    TestSetup setup;
+    EventLoop& loop{*setup.client->m_context.loop};
+    auto sockets{SocketPair()};
+
+    // Construct the client on the event loop thread, where sync() runs the
+    // registration inline and the exception reaches the constructor.
+    bool threw{false};
+    loop.sync([&] {
+        loop.testing_hook_misc = [](std::any arg) {
+            if (const char* const* tag{std::any_cast<const char*>(&arg)}; tag && std::string_view{*tag} == "client on disconnect") {
+                throw std::runtime_error("client on disconnect failed");
+            }
+        };
+        try {
+            (void)ConnectStream<messages::FooInterface>(loop, MakeStream(loop, sockets[0]));
+        } catch (const std::runtime_error& e) {
+            threw = true;
+            KJ_EXPECT(std::string_view{e.what()} == "client on disconnect failed", e.what());
+        }
+        loop.testing_hook_misc = nullptr;
+    });
+    KJ_EXPECT(threw);
+
+    // Deleting the connection closes sockets[0], so after reading what the
+    // client already sent (its bootstrap request), the peer reads EOF. If the
+    // connection leaked, poll() times out instead.
+    ssize_t n;
+    do {
+        pollfd pfd{.fd = sockets[1], .events = POLLIN, .revents = 0};
+        KJ_ASSERT(poll(&pfd, 1, /*timeout=*/10000) == 1);
+        char buf[256];
+        n = read(sockets[1], buf, sizeof(buf));
+    } while (n > 0);
+    KJ_EXPECT(n == 0);
+    close(sockets[1]);
 }
 
 KJ_TEST("Call async IPC method without thread or pool errors correctly")
