@@ -125,6 +125,34 @@ int CustomReadExtraParam(TypeList<int>, ServerContext&)
 {
     return 7;
 }
+
+#ifndef __cpp_lib_jthread
+// FIXME: Remove together with the test::StopToken replacement in foo.h.
+// Overloads for the test::StopToken replacement type, used when the standard
+// library doesn't provide std::stop_token. They work like the overloads in
+// mp/type-stop-token.h.
+template <>
+inline constexpr bool IsCancelParam<test::StopToken> = true;
+
+inline void CustomBuildExtraParam(TypeList<test::StopToken>, ClientInvokeContext& invoke_context, test::StopToken&& value)
+{
+    if (!value.stop_possible()) return;
+    invoke_context.register_cancel.emplace([token = std::move(value)](kj::Function<void()> cancel) -> kj::Own<void> {
+        return kj::heap<test::StopCallback<kj::Function<void()>>>(token, kj::mv(cancel));
+    });
+}
+
+template <typename ServerContext>
+test::StopToken CustomReadExtraParam(TypeList<test::StopToken>, ServerContext& server_context)
+{
+    if (!server_context.request_lock) return {};
+    assert(!server_context.cancel_fn);
+    test::StopSource source;
+    if (server_context.request_canceled) source.request_stop();
+    server_context.cancel_fn = [source]() mutable { source.request_stop(); };
+    return source.get_token();
+}
+#endif
 } // namespace mp
 
 #endif // MP_TEST_FOO_TYPES_H
