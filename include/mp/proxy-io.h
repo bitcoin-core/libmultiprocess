@@ -35,6 +35,14 @@ struct Listener;
 
 struct InvokeContext
 {
+    explicit InvokeContext(Connection& connection) : connection{connection} {}
+    virtual ~InvokeContext() = default;
+
+    //! Call fn() on the event loop thread, for code that has to run there,
+    //! like GetCapability(). ServerInvokeContext overrides this, because server
+    //! code reads params and builds results on worker threads.
+    virtual void syncUnlocked(kj::FunctionParam<void()> fn);
+
     Connection& connection;
 };
 
@@ -60,6 +68,15 @@ struct ServerInvokeContext : InvokeContext
     //! results structs if the request is canceled while the worker thread is
     //! reading params (`call_context.getParams()`) or writing results
     //! (`call_context.getResults()`).
+    //!
+    //! The worker thread reads params and writes results itself, instead of
+    //! passing C++ values to and from the event loop thread, so converting
+    //! large values between Cap'n Proto and C++ does not run on the event loop
+    //! thread and delay I/O for every other connection. Cap'n Proto documents
+    //! CallContext methods as callable only on the event loop thread, so this
+    //! relies on getParams() and getResults() only returning the params reader
+    //! and the results struct initialized on the event loop thread (see the
+    //! getResults() call in the mp.Context PassField() in type-context.h).
     Lock* cancel_lock{nullptr};
     //! For IPC methods that execute asynchronously, not on the event-loop
     //! thread, this is set to true if the IPC call was canceled by the client
@@ -72,6 +89,21 @@ struct ServerInvokeContext : InvokeContext
     ServerInvokeContext(ProxyServer& proxy_server, CallContext& call_context, int req)
         : InvokeContext{*proxy_server.m_context.connection}, proxy_server{proxy_server}, call_context{call_context}, req{req}
     {
+    }
+
+    //! Call fn() on the event loop thread with cancel_lock released while
+    //! waiting (see unlocked()). If the request was canceled, skip fn(), and
+    //! unlocked() throws InterruptException afterwards. Checking
+    //! request_canceled on the event loop thread without cancel_lock is safe,
+    //! because once the request is executing, only the event loop thread sets
+    //! it.
+    void syncUnlocked(kj::FunctionParam<void()> fn) override
+    {
+        unlocked([&] {
+            proxy_server.m_context.loop->sync([&] {
+                if (!request_canceled) fn();
+            });
+        });
     }
 
     //! Call fn() with cancel_lock released, so the event loop thread can
@@ -578,6 +610,32 @@ public:
     CleanupList m_sync_cleanup_fns;
 };
 
+//! Read a capability from a Cap'n Proto field on the event loop thread.
+//!
+//! Reading a capability adds a reference to its ClientHook, and ClientHook
+//! reference counts are not atomic. The event loop thread updates the same
+//! counts when other messages refer to the capability, when it is released, and
+//! when the connection is closed, so reading it on another thread is a data
+//! race that could free the ClientHook while it is still in use.
+template <typename Input>
+auto GetCapability(InvokeContext& invoke_context, Input&& input)
+{
+    using Client = std::remove_cvref_t<decltype(input.get())>;
+    if constexpr (std::is_lvalue_reference_v<decltype(input.get())>) {
+        // The input holds a client that was already read from the message, for
+        // example a ValueField from ReadList(), which reads capability list
+        // items with GetCapability().
+        return Client{kj::mv(input.get())};
+    } else {
+        std::optional<Client> client;
+        invoke_context.syncUnlocked([&] { client.emplace(input.get()); });
+        // If the request was canceled, syncUnlocked() threw InterruptException
+        // instead of returning without setting client.
+        assert(client);
+        return kj::mv(*client);
+    }
+}
+
 //! Vat id for server side of connection. Required argument to RpcSystem::bootStrap()
 //!
 //! "Vat" is Cap'n Proto nomenclature for a host of various objects that facilitates
@@ -864,6 +922,14 @@ struct ThreadContext
     //! to assert false if there's an attempt to execute a blocking operation
     //! which could deadlock the thread.
     bool loop_thread = false;
+
+    //! If this thread is executing an IPC request, the lock that keeps the
+    //! event loop thread from freeing the request's params and results while
+    //! this thread is using them (\ref ServerInvokeContext::cancel_lock). The
+    //! event loop thread takes the same mutex when the request is canceled, so
+    //! this thread must not wait for the event loop while holding it.
+    //! EventLoop::sync() asserts this.
+    Lock* request_lock = nullptr;
 
     //! Destructor which destroys the thread maps, coordinating with event
     //! loop threads that remove entries from them concurrently when
