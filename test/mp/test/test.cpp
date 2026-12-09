@@ -96,13 +96,14 @@ public:
     //! not start until the other members are initialized.
     std::thread thread;
 
-    TestSetup(bool client_owns_connection = true, bool server_owns_connection = true)
+    TestSetup(bool client_owns_connection = true, bool server_owns_connection = true, RaiseFn raise_fn = {})
         : thread{[&] {
-              EventLoop loop("mptest", [](mp::LogMessage log) {
-                  // Info logs are not printed by default, but will be shown with `mptest --verbose`
-                  KJ_LOG(INFO, log.level, log.message);
-                  if (log.level == mp::Log::Raise) throw std::runtime_error(log.message);
-              });
+              LogOptions log_opts{.log_fn = [](mp::LogMessage log) {
+                                      // Info logs are not printed by default, but will be shown with `mptest --verbose`
+                                      KJ_LOG(INFO, log.level, log.message);
+                                  },
+                                  .raise_fn = std::move(raise_fn)};
+              EventLoop loop("mptest", std::move(log_opts));
               auto pipe = loop.m_io_context.provider->newTwoWayPipe();
 
               auto server_result = ServeStream<messages::FooInterface>(
@@ -341,6 +342,53 @@ KJ_TEST("Calling IPC method and disconnecting during the call")
     setup.server->m_impl->m_fn = setup.client_disconnect;
 
     EXPECT_EXCEPTION(foo->callFn(), "IPC client method call interrupted by disconnect.");
+}
+
+KJ_TEST("Client call errors are thrown with their error type")
+{
+    TestSetup setup{/*client_owns_connection=*/false};
+    ProxyClient<messages::FooInterface>* foo = setup.client.get();
+
+    // An exception from the server method is reported as a RemoteError.
+    setup.server->m_impl->m_fn = [] { throw std::runtime_error("server method failed"); };
+    try {
+        foo->callFn();
+        KJ_EXPECT(false);
+    } catch (const RemoteError& e) {
+        KJ_EXPECT(std::string_view{e.what()}.find("server method failed") != std::string_view::npos);
+    }
+
+    // A call after the connection is closed is reported as a DisconnectedError.
+    setup.client_disconnect();
+    try {
+        foo->add(1, 2);
+        KJ_EXPECT(false);
+    } catch (const DisconnectedError& e) {
+        KJ_EXPECT(std::string_view{e.what()} == "IPC client method called after disconnect.");
+    }
+}
+
+KJ_TEST("Client call errors are passed to raise_fn")
+{
+    // Application exceptions that are mapped from mp::Error errors in the
+    // raise_fn callback below.
+    struct AppError : std::runtime_error {
+        using std::runtime_error::runtime_error;
+    };
+    RaiseFn raise_fn = [](const Error& error) {
+        if (dynamic_cast<const DisconnectedError*>(&error)) throw AppError{std::string{"disconnected: "} + error.what()};
+    };
+
+    TestSetup setup{/*client_owns_connection=*/false, /*server_owns_connection=*/true, kj::mv(raise_fn)};
+    ProxyClient<messages::FooInterface>* foo = setup.client.get();
+
+    setup.client_disconnect();
+    try {
+        foo->add(1, 2);
+        KJ_EXPECT(false);
+    } catch (const AppError& e) {
+        KJ_EXPECT(std::string_view{e.what()} == "disconnected: IPC client method called after disconnect.");
+    }
 }
 
 KJ_TEST("Calling IPC method, disconnecting and blocking during the call")
@@ -817,7 +865,6 @@ KJ_TEST("onDisconnect handler does not run after the connection is destroyed")
     std::thread thread{[&] {
         EventLoop loop("mptest", [](mp::LogMessage log) {
             KJ_LOG(INFO, log.level, log.message);
-            if (log.level == mp::Log::Raise) throw std::runtime_error(log.message);
         });
         auto pipe = loop.m_io_context.provider->newTwoWayPipe();
 

@@ -8,17 +8,13 @@
 #include <kj/debug.h>
 #include <mp/proxy-io.h>
 
-#include <stdexcept>
-
 namespace mp {
 namespace test {
 
-//! Default event loop log handler used by tests. Logs all messages and throws
-//! on errors so calling code can assert on them.
+//! Default event loop log handler used by tests. Logs all messages.
 inline void DefaultLogHandler(LogMessage log)
 {
     KJ_LOG(INFO, log.level, log.message);
-    if (log.level == Log::Raise) throw std::runtime_error(log.message);
 }
 
 } // namespace test
