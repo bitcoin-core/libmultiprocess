@@ -780,11 +780,16 @@ void clientInvoke(ProxyClient& proxy_client, const GetRequest& get_request, Fiel
             }));
     });
 
-    Lock lock(thread_context.waiter->m_mutex);
-    thread_context.waiter->wait(lock, [&done]() { return done; });
+    // Only hold the waiter mutex while waiting. RaiseError() below calls
+    // application callbacks, which could make another IPC call from this
+    // thread and deadlock trying to lock the same mutex.
+    {
+        Lock lock(thread_context.waiter->m_mutex);
+        thread_context.waiter->wait(lock, [&done]() { return done; });
+    }
     if (exception) std::rethrow_exception(exception);
-    if (!kj_exception.empty()) MP_LOGPLAIN(*proxy_client.m_context.loop, Log::Raise) << kj_exception;
-    if (disconnected) MP_LOGPLAIN(*proxy_client.m_context.loop, Log::Raise) << disconnected;
+    if (!kj_exception.empty()) RaiseError(*proxy_client.m_context.loop, RemoteError{kj_exception});
+    if (disconnected) RaiseError(*proxy_client.m_context.loop, DisconnectedError{disconnected});
 }
 
 //! Invoke callable `fn()` that may return void. If it does return void, replace

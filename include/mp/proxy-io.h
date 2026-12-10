@@ -26,8 +26,10 @@
 #include <optional>
 #include <ranges>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <thread>
+#include <type_traits>
 
 namespace mp {
 struct ThreadContext;
@@ -179,6 +181,31 @@ struct LogMessage {
 
 using LogFn = std::function<void(LogMessage)>;
 
+//! Base class for client method call errors. Applications can map them to
+//! their own exceptions in LogOptions::raise_fn.
+class Error : public std::runtime_error
+{
+public:
+    using std::runtime_error::runtime_error;
+};
+
+//! Client method call failed because the connection was closed.
+class DisconnectedError : public Error
+{
+public:
+    using Error::Error;
+};
+
+//! Client method call failed with an exception that is not a disconnect, for
+//! example an uncaught exception on the remote side.
+class RemoteError : public Error
+{
+public:
+    using Error::Error;
+};
+
+using RaiseFn = std::function<void(const Error&)>;
+
 struct LogOptions {
 
     //! External logging callback.
@@ -191,6 +218,10 @@ struct LogOptions {
     //! Messages with a severity level less than log_level will not be
     //! reported.
     Log log_level{Log::Trace};
+
+    //! Callback that maps client method call errors to application exceptions.
+    //! If not set, errors are logged with Log::Raise level instead.
+    RaiseFn raise_fn{};
 };
 
 class Logger
@@ -416,6 +447,23 @@ public:
     //! requiring a dedicated hook for each one.
     std::function<void(std::any)> testing_hook_misc;
 };
+
+//! Raise a client method call error:
+//! - If raise_fn is set, call it so the application can throw its own exception.
+//! - Otherwise, log the error with Log::Raise level.
+//! If no exception was thrown by then, throw the error object, e.g. a
+//! DisconnectedError.
+template <typename E>
+[[noreturn]] void RaiseError(EventLoop& loop, const E& error)
+{
+    static_assert(std::is_base_of_v<Error, E>);
+    if (loop.m_log_opts.raise_fn) {
+        loop.m_log_opts.raise_fn(error);
+    } else {
+        MP_LOGPLAIN(loop, Log::Raise) << error.what();
+    }
+    throw error;
+}
 
 //! Single element task queue used to handle recursive capnp calls. (If the
 //! server makes a callback into the client in the middle of a request, while the client
