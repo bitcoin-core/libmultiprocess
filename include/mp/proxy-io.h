@@ -89,15 +89,29 @@ struct ServerInvokeContext : InvokeContext
     //! canceled, so the caller stops instead of accessing the freed structs. If
     //! fn() itself threw, the InterruptException takes precedence over its
     //! exception, which could not be returned to the canceled caller anyway.
-    template <typename Fn>
-    decltype(auto) unlocked(Fn&& fn)
+    //!
+    //! Then call after() with the lock held, passing a pointer to fn()'s
+    //! result, or null if fn() threw (see TryFinally). The result is stored
+    //! without being moved or copied, so after() can serialize results of
+    //! types that are not movable.
+    template <typename Fn, typename After>
+    void unlocked(Fn&& fn, After&& after)
     {
-        if (!cancel_lock) return std::forward<Fn>(fn)();
-        cancel_lock->m_lock.unlock();
-        return TryFinally(std::forward<Fn>(fn), [&] {
-            cancel_lock->m_lock.lock();
-            if (request_canceled) throw InterruptException{"canceled"};
+        if (cancel_lock) cancel_lock->m_lock.unlock();
+        TryFinally(std::forward<Fn>(fn), [&](auto* result) {
+            if (cancel_lock) {
+                cancel_lock->m_lock.lock();
+                if (request_canceled) throw InterruptException{"canceled"};
+            }
+            std::forward<After>(after)(result);
         });
+    }
+
+    //! Overload of unlocked() for callers that do not use fn()'s result.
+    template <typename Fn>
+    void unlocked(Fn&& fn)
+    {
+        unlocked(std::forward<Fn>(fn), [](auto*) {});
     }
 };
 
