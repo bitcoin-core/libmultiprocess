@@ -336,6 +336,19 @@ KJ_TEST("Enum values that don't fit the enum's underlying type are rejected")
     }
 }
 
+KJ_TEST("Pointer output parameters a method doesn't set are returned as zero")
+{
+    TestSetup setup;
+    ProxyClient<messages::FooInterface>* foo = setup.client.get();
+
+    int out{-1};
+    foo->writeOut(/*write=*/true, &out);
+    KJ_EXPECT(out == 5);
+    out = -1;
+    foo->writeOut(/*write=*/false, &out);
+    KJ_EXPECT(out == 0);
+}
+
 KJ_TEST("Call IPC method after client connection is closed")
 {
     TestSetup setup{/*client_owns_connection=*/false};
