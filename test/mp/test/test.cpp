@@ -16,6 +16,7 @@
 #include <cstring>
 #include <functional>
 #include <future>
+#include <initializer_list>
 #include <kj/async.h>
 #include <kj/async-io.h>
 #include <kj/common.h>
@@ -43,6 +44,7 @@
 #include <type_traits>
 #include <unordered_set>
 #include <utility>
+#include <variant>
 #include <vector>
 
 //! Assert that a call throws std::runtime_error with the given message.
@@ -298,6 +300,39 @@ KJ_TEST("Call FooInterface methods")
     for (int i = 0; i < 3; ++i) {
         KJ_REQUIRE(bars[i] != nullptr);
         KJ_EXPECT(bars[i]->value() == i);
+    }
+}
+
+//! Send a raw passEnum request, bypassing the C++ client so values that don't
+//! fit FooEnum can be sent, and return the result or the error description.
+static std::variant<int32_t, std::string> SendRawEnum(ProxyClient<messages::FooInterface>& foo, int32_t value)
+{
+    std::promise<std::variant<int32_t, std::string>> promise;
+    foo.m_context.loop->sync([&] {
+        auto request{foo.m_client.passEnumRequest()};
+        request.setArg(value);
+        foo.m_context.loop->m_task_set->add(request.send().then(
+            [&](auto&& response) { promise.set_value(response.getResult()); },
+            [&](kj::Exception&& e) { promise.set_value(std::string{e.getDescription().cStr()}); }));
+    });
+    return promise.get_future().get();
+}
+
+KJ_TEST("Enum values that don't fit the enum's underlying type are rejected")
+{
+    TestSetup setup;
+    ProxyClient<messages::FooInterface>* foo = setup.client.get();
+
+    KJ_EXPECT(foo->passEnum(FooEnum::TWO) == FooEnum::TWO);
+    KJ_EXPECT(std::get<int32_t>(SendRawEnum(*foo, 2)) == 2);
+    // A value that fits uint8_t but names no enumerator is passed through.
+    KJ_EXPECT(std::get<int32_t>(SendRawEnum(*foo, 3)) == 3);
+    // A value that doesn't fit uint8_t is rejected instead of being truncated
+    // to 0 or, for 258, to the valid value TWO.
+    for (int32_t value : {256, 258, -1}) {
+        auto result{SendRawEnum(*foo, value)};
+        KJ_EXPECT(std::holds_alternative<std::string>(result) &&
+                  std::get<std::string>(result).find("out of bound enum received") != std::string::npos, value);
     }
 }
 
