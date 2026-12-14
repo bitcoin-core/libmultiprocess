@@ -15,6 +15,7 @@
 #include <any>
 #include <assert.h>
 #include <algorithm>
+#include <atomic>
 #include <condition_variable>
 #include <cstdlib>
 #include <exception>
@@ -59,60 +60,11 @@ struct InvokeContext
     template <typename Fn>
     void withConnection(Fn&& fn);
 
-    //! Call fn() with cancel_lock released, so the event loop thread can
-    //! handle a cancellation while fn() runs, and reacquire it afterwards.
-    //!
-    //! Use this for code that can wait for the event loop thread
-    //! (EventLoop::sync(), a remote call, destroying a ProxyClient), because
-    //! the event loop thread locks cancel_lock's mutex to cancel the request,
-    //! so waiting for it with the lock held can deadlock. fn() must not access
-    //! the request's params or results structs (call_context.getParams() and
-    //! getResults()) from this thread, because the event loop thread can free
-    //! them while the lock is released.
-    //!
-    //! After reacquiring the lock, throw InterruptException if the request was
-    //! canceled, so the caller stops instead of accessing the freed structs. If
-    //! fn() itself threw, the InterruptException takes precedence over its
-    //! exception, which could not be returned to the canceled caller anyway.
-    template <typename Fn>
-    decltype(auto) unlocked(Fn&& fn)
-    {
-        if (!cancel_lock) return std::forward<Fn>(fn)();
-        cancel_lock->m_lock.unlock();
-        return TryFinally(std::forward<Fn>(fn), [&] {
-            cancel_lock->m_lock.lock();
-            if (request_canceled) throw InterruptException{"canceled"};
-        });
-    }
-
-    //! Mark the IPC call canceled. Must be called on the event loop thread,
-    // with cancel_lock's mutex held if cancel_lock is set.
-    void setCanceled()
-    {
-        request_canceled = true;
-        connection = nullptr;
-    }
-
     //! Event loop the connection runs on. Unlike the connection, this can be
     //! used from any thread, because it outlives the IPC call.
     EventLoop& loop;
 
-    //! For IPC methods that execute asynchronously, not on the event-loop
-    //! thread: lock preventing the event-loop thread from freeing the params or
-    //! results structs if the request is canceled while the worker thread is
-    //! reading params (`call_context.getParams()`) or writing results
-    //! (`call_context.getResults()`).
-    Lock* cancel_lock{nullptr};
-
-    //! For IPC methods that execute asynchronously, not on the event-loop
-    //! thread, this is set to true if the IPC call was canceled by the client
-    //! or canceled by a disconnection. If the call runs on the event-loop
-    //! thread, it can't be canceled. This should be accessed with cancel_lock
-    //! held if it is not null, since in the asynchronous case it is accessed
-    //! from multiple threads.
-    bool request_canceled{false};
-
-private:
+protected:
     //! Connection used by the IPC call. Only accessed on the event loop thread,
     //! by withConnection() and setCanceled(), because the event loop thread can
     //! destroy the connection while a worker thread executes the call. Set to
@@ -145,6 +97,20 @@ struct ServerInvokeContext : InvokeContext
     ServerInvokeContext(ProxyServer& proxy_server, CallContext& call_context, int req)
         : InvokeContext{proxy_server.m_context.connection, *proxy_server.m_context.loop}, proxy_server{proxy_server}, call_context{call_context}, req{req}
     {
+    }
+
+    //! For IPC methods that execute asynchronously, not on the event-loop
+    //! thread, this is set to true if the IPC call was canceled by the client
+    //! or canceled by a disconnection. If the call runs on the event-loop
+    //! thread, it can't be canceled. Atomic because the event loop thread sets
+    //! it while the worker thread can be reading it.
+    std::atomic<bool> request_canceled{false};
+
+    //! Mark the IPC call canceled. Must be called on the event loop thread.
+    void setCanceled()
+    {
+        request_canceled = true;
+        connection = nullptr;
     }
 };
 
@@ -640,15 +606,13 @@ void InvokeContext::withConnection(Fn&& fn)
     // behalf of other threads. std::exception_ptr also keeps the exception
     // type, so an InterruptException is still caught as one.
     std::exception_ptr exception;
-    unlocked([&] {
-        loop.sync([&] {
-            try {
-                if (!connection) throw InterruptException{"canceled"};
-                fn(*connection);
-            } catch (...) {
-                exception = std::current_exception();
-            }
-        });
+    loop.sync([&] {
+        try {
+            if (!connection) throw InterruptException{"canceled"};
+            fn(*connection);
+        } catch (...) {
+            exception = std::current_exception();
+        }
     });
     if (exception) std::rethrow_exception(exception);
 }

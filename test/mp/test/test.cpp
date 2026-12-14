@@ -586,8 +586,7 @@ KJ_TEST("Calling async IPC method, with server disconnect after cleanup")
     // Use testing_hook_async_request_done to trigger a disconnect from the
     // worker thread after it executes an async request but before it returns.
     // Without the bugfix, the m_on_cancel callback would be called at this
-    // point, accessing the cancel_mutex stack variable that had gone out of
-    // scope.
+    // point, accessing stack variables that had gone out of scope.
     TestSetup setup;
     ProxyClient<messages::FooInterface>* foo = setup.client.get();
     foo->initThreadMap();
@@ -599,6 +598,38 @@ KJ_TEST("Calling async IPC method, with server disconnect after cleanup")
     };
 
     EXPECT_EXCEPTION(foo->callFnAsync(), "IPC client method call interrupted by disconnect.");
+}
+
+KJ_TEST("Calling async IPC method with a callback, with client disconnect during the callback's destroy() call")
+{
+    // Regression test for the deadlock reported in
+    // https://ipcbugs.ofsky.org/audits/ar-84/, where a client disconnects
+    // instead of responding to the destroy() call for a callback parameter.
+    // The server thread called destroy() while holding a lock that the event
+    // loop thread needed to cancel the request, so neither thread could
+    // continue.
+    class Callback : public FooCallback
+    {
+    public:
+        int call(int arg) override { return arg; }
+    };
+    // Declared before TestSetup so they outlive the hooks and the client
+    // connection.
+    Callback callback;
+    std::atomic<int> requests{0};
+
+    TestSetup setup{/*client_owns_connection=*/false};
+    ProxyClient<messages::FooInterface>* foo = setup.client.get();
+    foo->initThreadMap();
+
+    // Disconnect when the client starts executing destroy(), the third async
+    // request after callback() on the server and call() on the client.
+    EventLoop& loop = *setup.server->m_context.loop;
+    loop.testing_hook_async_request_start = [&] {
+        if (++requests == 3) setup.client_disconnect();
+    };
+
+    EXPECT_EXCEPTION(foo->callback(callback, 1), "IPC client method call interrupted by disconnect.");
 }
 
 KJ_TEST("Destroying ProxyClient<> with destroy method after peer disconnect")
