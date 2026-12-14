@@ -551,22 +551,21 @@ struct ServerCall
     template <typename ServerContext, typename... Args>
     decltype(auto) invoke(ServerContext& server_context, TypeList<>, Args&&... args) const
     {
-        // Release cancel_lock while executing the method, because the method
-        // can take arbitrarily long to return, and the event loop will need the
-        // lock itself in on_cancel if the call is canceled. If the call was
-        // canceled, unlocked() throws InterruptException afterwards, because
-        // there is no point continuing and trying to fill the
-        // call_context.getResults() struct. It's also important to stop
-        // executing because the connection may have been destroyed as
-        // described in https://github.com/bitcoin/bitcoin/issues/34250 and
-        // there could be invalid references to the destroyed Connection object
-        // if this continued.
-        return server_context.unlocked([&]() -> decltype(auto) {
-            return ProxyServerMethodTraits<
-                typename std::remove_reference_t<decltype(server_context.proxy_server)>::Interface,
-                typename decltype(server_context.call_context.getParams())::Reads
-            >::invoke(server_context, std::forward<Args>(args)...);
-        });
+        // If the call was canceled, throw InterruptException after the method
+        // returns, because there is no point building results that won't be
+        // sent. If the method itself threw, the InterruptException takes
+        // precedence over its exception, which could not be returned to the
+        // canceled caller anyway.
+        return TryFinally(
+            [&]() -> decltype(auto) {
+                return ProxyServerMethodTraits<
+                    typename std::remove_reference_t<decltype(server_context.proxy_server)>::Interface,
+                    typename decltype(server_context.call_context.getParams())::Reads
+                >::invoke(server_context, std::forward<Args>(args)...);
+            },
+            [&] {
+                if (server_context.request_canceled) throw InterruptException{"canceled"};
+            });
     }
 };
 
@@ -575,10 +574,7 @@ struct ServerDestroy
     template <typename ServerContext, typename... Args>
     void invoke(ServerContext& server_context, TypeList<>, Args&&... args) const
     {
-        // Release cancel_lock like ServerCall does, because invokeDestroy()
-        // waits for the event loop thread, which can be blocked on the lock in
-        // on_cancel if the call is canceled.
-        server_context.unlocked([&] { server_context.proxy_server.invokeDestroy(std::forward<Args>(args)...); });
+        server_context.proxy_server.invokeDestroy(std::forward<Args>(args)...);
     }
 };
 
