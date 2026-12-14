@@ -11,7 +11,11 @@ namespace mp {
 template <typename Interface, typename Impl>
 kj::Own<typename Interface::Server> MakeProxyServer(InvokeContext& context, std::shared_ptr<Impl> impl)
 {
-    return kj::heap<ProxyServer<Interface>>(std::move(impl), context.connection);
+    kj::Own<typename Interface::Server> server;
+    context.withConnection([&](Connection& connection) {
+        server = kj::heap<ProxyServer<Interface>>(std::move(impl), connection);
+    });
+    return server;
 }
 
 template <typename Interface, typename Impl>
@@ -19,6 +23,11 @@ kj::Own<typename Interface::Server> CustomMakeProxyServer(InvokeContext& context
 {
     return MakeProxyServer<Interface, Impl>(context, std::move(impl));
 }
+
+// The CustomBuildField overloads below create the ProxyServer and store it in
+// the output inside one withConnection() call, so ~ProxyServerBase, which needs
+// to run on the event loop thread, never runs on a worker thread if something
+// throws in between.
 
 template <typename Impl, typename Value, typename Output>
     requires InterfaceField<Output>
@@ -30,7 +39,9 @@ void CustomBuildField(TypeList<std::unique_ptr<Impl>>,
 {
     if (value) {
         using Interface = typename decltype(output.get())::Calls;
-        output.set(CustomMakeProxyServer<Interface, Impl>(invoke_context, std::shared_ptr<Impl>(value.release())));
+        invoke_context.withConnection([&](Connection&) {
+            output.set(CustomMakeProxyServer<Interface, Impl>(invoke_context, std::shared_ptr<Impl>(value.release())));
+        });
     }
 }
 
@@ -44,7 +55,9 @@ void CustomBuildField(TypeList<std::shared_ptr<Impl>>,
 {
     if (value) {
         using Interface = typename decltype(output.get())::Calls;
-        output.set(CustomMakeProxyServer<Interface, Impl>(invoke_context, std::forward<Value>(value)));
+        invoke_context.withConnection([&](Connection&) {
+            output.set(CustomMakeProxyServer<Interface, Impl>(invoke_context, std::forward<Value>(value)));
+        });
     }
 }
 
@@ -60,14 +73,20 @@ void CustomBuildField(TypeList<Impl&>,
     // wrapped implementation when the proxy client is destroyed or
     // disconnected.
     using Interface = typename decltype(output.get())::Calls;
-    output.set(CustomMakeProxyServer<Interface, Impl>(invoke_context, std::shared_ptr<Impl>(&value, [](Impl*){})));
+    invoke_context.withConnection([&](Connection&) {
+        output.set(CustomMakeProxyServer<Interface, Impl>(invoke_context, std::shared_ptr<Impl>(&value, [](Impl*){})));
+    });
 }
 
 template <typename Interface, typename Impl>
 std::unique_ptr<Impl> MakeProxyClient(InvokeContext& context, typename Interface::Client&& client)
 {
-    return std::make_unique<ProxyClient<Interface>>(
-        std::move(client), &context.connection, /* destroy_connection= */ false);
+    std::unique_ptr<Impl> proxy_client;
+    context.withConnection([&](Connection& connection) {
+        proxy_client = std::make_unique<ProxyClient<Interface>>(
+            std::move(client), &connection, /* destroy_connection= */ false);
+    });
+    return proxy_client;
 }
 
 template <typename Interface, typename Impl>

@@ -18,39 +18,42 @@ void CustomBuildField(TypeList<>,
     ClientInvokeContext& invoke_context,
     Output&& output)
 {
-    auto& connection = invoke_context.connection;
     auto& thread_context = invoke_context.thread_context;
 
-    // Create local Thread::Server object corresponding to the current thread
-    // and pass a Thread::Client reference to it in the Context.callbackThread
-    // field so the function being called can make callbacks to this thread.
-    // Also store the Thread::Client reference in the callback_threads map so
-    // future calls over this connection can reuse it.
-    auto [callback_thread, _]{SetThread(
-        GuardedRef{thread_context.waiter->m_mutex, thread_context.callback_threads}, &connection,
-        [&] { return connection.m_threads.add(kj::heap<ProxyServer<Thread>>(connection, thread_context, std::thread{})); })};
+    // clientInvoke() builds params on the event loop thread, so
+    // withConnection() calls this function directly.
+    invoke_context.withConnection([&](Connection& connection) {
+        // Create local Thread::Server object corresponding to the current thread
+        // and pass a Thread::Client reference to it in the Context.callbackThread
+        // field so the function being called can make callbacks to this thread.
+        // Also store the Thread::Client reference in the callback_threads map so
+        // future calls over this connection can reuse it.
+        auto [callback_thread, _]{SetThread(
+            GuardedRef{thread_context.waiter->m_mutex, thread_context.callback_threads}, &connection,
+            [&] { return connection.m_threads.add(kj::heap<ProxyServer<Thread>>(connection, thread_context, std::thread{})); })};
 
-    // Call remote ThreadMap.makeThread function so server will create a
-    // dedicated worker thread to run function calls from this thread. Store the
-    // Thread::Client reference it returns in the request_threads map.
-    auto make_request_thread{[&]{
-        // This code will only run if an IPC client call is being made for the
-        // first time on this thread. After the first call, subsequent calls
-        // will use the existing request thread. This code will also never run at
-        // all if the current thread is a request thread created for a different
-        // IPC client, because in that case PassField code (below) will have set
-        // request_thread to point to the calling thread.
-        auto request = connection.m_thread_map.makeThreadRequest();
-        request.setName(thread_context.thread_name);
-        return request.send().getResult(); // Nonblocking due to capnp request pipelining.
-    }};
-    auto [request_thread, _1]{SetThread(
-        GuardedRef{thread_context.waiter->m_mutex, thread_context.request_threads},
-        &connection, make_request_thread)};
+        // Call remote ThreadMap.makeThread function so server will create a
+        // dedicated worker thread to run function calls from this thread. Store the
+        // Thread::Client reference it returns in the request_threads map.
+        auto make_request_thread{[&]{
+            // This code will only run if an IPC client call is being made for the
+            // first time on this thread. After the first call, subsequent calls
+            // will use the existing request thread. This code will also never run at
+            // all if the current thread is a request thread created for a different
+            // IPC client, because in that case PassField code (below) will have set
+            // request_thread to point to the calling thread.
+            auto request = connection.m_thread_map.makeThreadRequest();
+            request.setName(thread_context.thread_name);
+            return request.send().getResult(); // Nonblocking due to capnp request pipelining.
+        }};
+        auto [request_thread, _1]{SetThread(
+            GuardedRef{thread_context.waiter->m_mutex, thread_context.request_threads},
+            &connection, make_request_thread)};
 
-    auto context = output.init();
-    context.setThread(request_thread->second->m_client);
-    context.setCallbackThread(callback_thread->second->m_client);
+        auto context = output.init();
+        context.setThread(request_thread->second->m_client);
+        context.setCallbackThread(callback_thread->second->m_client);
+    });
 }
 
 //! PassField override for mp.Context arguments. Return asynchronously and call
@@ -105,7 +108,7 @@ auto PassField(Priority<1>, TypeList<>, ServerContext& server_context, const Fn&
         loop.sync([&] {
             // Detect request being canceled before it executes.
             if (cancel_monitor.m_canceled) {
-                server_context.request_canceled = true;
+                server_context.setCanceled();
                 return;
             }
             // Detect request being canceled while it executes.
@@ -124,7 +127,7 @@ auto PassField(Priority<1>, TypeList<>, ServerContext& server_context, const Fn&
                 // execution thread always checks request_canceled
                 // as well before accessing the structs.
                 Lock cancel_lock{cancel_mutex};
-                server_context.request_canceled = true;
+                server_context.setCanceled();
             };
             // Update requests_threads map if not canceled. We know
             // the request is not canceled currently because

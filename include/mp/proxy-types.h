@@ -351,7 +351,12 @@ auto PassField(Priority<1>, TypeList<LocalType&>, ServerContext& server_context,
     const auto& params = server_context.call_context.getParams();
     const auto& input = Make<StructField, Accessor>(params);
     using Interface = typename Decay<decltype(input.get())>::Calls;
-    auto param = std::make_unique<ProxyClient<Interface>>(input.get(), server_context.proxy_server.m_context.connection, false);
+    auto capability = input.get();
+    std::unique_ptr<ProxyClient<Interface>> param;
+    server_context.withConnection([&](Connection& connection) {
+        param = std::make_unique<ProxyClient<Interface>>(
+            std::move(capability), &connection, /* destroy_connection= */ false);
+    });
     fn.invoke(server_context, std::forward<Args>(args)..., *param);
 }
 
@@ -741,7 +746,7 @@ void clientInvoke(ProxyClient& proxy_client, const GetRequest& get_request, Fiel
         auto request = (proxy_client.m_client.*get_request)(nullptr);
         using Request = CapRequestTraits<decltype(request)>;
         using FieldList = typename ProxyClientMethodTraits<typename ProxyClient::Interface, typename Request::Params>::Fields;
-        invoke_context.emplace(*proxy_client.m_context.connection, thread_context);
+        invoke_context.emplace(*proxy_client.m_context.connection, *proxy_client.m_context.loop, thread_context);
         IterateFields().handleChain(*invoke_context, request, FieldList(), typename FieldObjs::BuildParams{&fields}...);
         MP_LOGPLAIN(*proxy_client.m_context.loop, Log::Debug)
             << "{" << thread_context.thread_name << "} IPC client send "
