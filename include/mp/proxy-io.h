@@ -33,6 +33,24 @@ namespace mp {
 struct ThreadContext;
 struct Listener;
 
+//! Hook that makes a client call cancelable. clientInvoke calls it once on the
+//! event loop thread, after the request is sent, with a function that cancels
+//! the request, so the hook should not block. If the hook throws, the request
+//! is canceled and the exception is rethrown to the caller. The cancel function
+//! can be called from any thread until the returned guard is destroyed, and it
+//! can be called before the hook returns if the caller already wants to cancel.
+//! clientInvoke destroys the guard before returning, so destroying the guard
+//! must unregister the cancel function and wait for a call to it that is
+//! running on another thread.
+using RegisterCancelFn = kj::Function<kj::Own<void>(kj::Function<void()> cancel)>;
+
+//! Trait that marks a parameter type as cancelable. CustomBuildExtraParam
+//! overloads for a type that sets ClientInvokeContext::register_cancel must
+//! specialize it to true, otherwise clientInvoke doesn't compile the
+//! cancellation code for the method.
+template <typename T>
+inline constexpr bool IsCancelParam = false;
+
 struct InvokeContext
 {
     Connection& connection;
@@ -41,6 +59,17 @@ struct InvokeContext
 struct ClientInvokeContext : InvokeContext
 {
     ThreadContext& thread_context;
+    //! Hook that makes the call cancelable. Build overloads for a type with
+    //! IsCancelParam can set it while building a parameter. If it is set and
+    //! the cancel function is called before the call returns, clientInvoke
+    //! cancels the request and throws.
+    //!
+    //! Canceling returns control to the caller, but doesn't free the server
+    //! thread. If the server method keeps running, because it doesn't have the
+    //! `$Cxx.allowCancellation` annotation or ignores the cancellation, the next
+    //! call from the same client thread runs on the same server thread, so it
+    //! waits until the canceled call returns.
+    std::optional<RegisterCancelFn> register_cancel;
     ClientInvokeContext(Connection& conn, ThreadContext& thread_context)
         : InvokeContext{conn}, thread_context{thread_context}
     {
@@ -60,26 +89,36 @@ struct ServerInvokeContext : InvokeContext
     //! results structs if the request is canceled while the worker thread is
     //! reading params (`call_context.getParams()`) or writing results
     //! (`call_context.getResults()`).
-    Lock* cancel_lock{nullptr};
+    Lock* request_lock{nullptr};
     //! For IPC methods that execute asynchronously, not on the event-loop
     //! thread, this is set to true if the IPC call was canceled by the client
     //! or canceled by a disconnection. If the call runs on the event-loop
-    //! thread, it can't be canceled. This should be accessed with cancel_lock
+    //! thread, it can't be canceled. This should be accessed with request_lock
     //! held if it is not null, since in the asynchronous case it is accessed
     //! from multiple threads.
     bool request_canceled{false};
+    //! For IPC methods that execute asynchronously, not on the event-loop
+    //! thread: optional callback to run if the request is canceled while the
+    //! method is executing. CustomReadExtraParam overloads can set it, since
+    //! they run with request_lock held before the method is called, and it is
+    //! cleared after the method returns.
+    //!
+    //! The callback runs on the event loop thread with request_lock's mutex
+    //! held, from the destructor of the object detecting cancellation, so it
+    //! must return quickly, must not make IPC calls, and must not throw.
+    std::function<void()> cancel_fn;
 
     ServerInvokeContext(ProxyServer& proxy_server, CallContext& call_context, int req)
         : InvokeContext{*proxy_server.m_context.connection}, proxy_server{proxy_server}, call_context{call_context}, req{req}
     {
     }
 
-    //! Call fn() with cancel_lock released, so the event loop thread can
+    //! Call fn() with request_lock released, so the event loop thread can
     //! handle a cancellation while fn() runs, and reacquire it afterwards.
     //!
     //! Use this for code that can wait for the event loop thread
     //! (EventLoop::sync(), a remote call, destroying a ProxyClient), because
-    //! the event loop thread locks cancel_lock's mutex to cancel the request,
+    //! the event loop thread locks request_lock's mutex to cancel the request,
     //! so waiting for it with the lock held can deadlock. fn() must not access
     //! the request's params or results structs (call_context.getParams() and
     //! getResults()) from this thread, because the event loop thread can free
@@ -92,10 +131,10 @@ struct ServerInvokeContext : InvokeContext
     template <typename Fn>
     decltype(auto) unlocked(Fn&& fn)
     {
-        if (!cancel_lock) return std::forward<Fn>(fn)();
-        cancel_lock->m_lock.unlock();
+        if (!request_lock) return std::forward<Fn>(fn)();
+        request_lock->m_lock.unlock();
         return TryFinally(std::forward<Fn>(fn), [&] {
-            cancel_lock->m_lock.lock();
+            request_lock->m_lock.lock();
             if (request_canceled) throw InterruptException{"canceled"};
         });
     }
@@ -883,7 +922,10 @@ kj::Promise<T> ProxyServer<Thread>::post(Fn&& fn)
     // the thread finishes executing. The self variable needs to be destroyed on
     // the event loop thread so it is freed in a sync() call below.
     auto self = thisCap();
-    auto ret = m_thread_ready.then([this, self = std::move(self), fn = std::forward<Fn>(fn), ready_fulfiller = kj::mv(ready.fulfiller), cancel_monitor_ptr = kj::mv(cancel_monitor_ptr)]() mutable {
+    // Fork the previous call's ready signal, so if this call is canceled before
+    // it is posted, the next call can still wait for it below.
+    auto prev_ready = kj::mv(m_thread_ready).fork();
+    auto ret = prev_ready.addBranch().then([this, self = std::move(self), fn = std::forward<Fn>(fn), ready_fulfiller = kj::mv(ready.fulfiller), cancel_monitor_ptr = kj::mv(cancel_monitor_ptr)]() mutable {
         auto result = kj::newPromiseAndFulfiller<T>(); // Signaled when fn() is called, with its return value.
         bool posted = m_thread_context.waiter->post([this, self = std::move(self), fn = std::forward<Fn>(fn), ready_fulfiller = kj::mv(ready_fulfiller), result_fulfiller = kj::mv(result.fulfiller), cancel_monitor_ptr = kj::mv(cancel_monitor_ptr)]() mutable {
             // Fulfill ready.promise now, as soon as the Waiter starts executing
@@ -931,7 +973,16 @@ kj::Promise<T> ProxyServer<Thread>::post(Fn&& fn)
         assert(posted);
         return kj::mv(result.promise);
     }).attach(kj::heap<CancelProbe>(cancel_monitor));
-    m_thread_ready = kj::mv(ready.promise);
+    // If this call is canceled while it is waiting for the previous call to
+    // start, the lambda above is destroyed along with ready_fulfiller, which
+    // rejects ready.promise. In that case the thread is still running or about
+    // to run the previous call, so make the next call wait for the previous
+    // call's ready signal instead. Letting the rejection through would fail the
+    // next call, and treating it as ready could post the next call while the
+    // thread is busy.
+    m_thread_ready = kj::mv(ready.promise).catch_([prev_ready = prev_ready.addBranch()](kj::Exception&&) mutable {
+        return kj::mv(prev_ready);
+    });
     return ret;
 }
 

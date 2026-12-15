@@ -28,10 +28,12 @@
 #include <list> // IWYU pragma: keep
 #include <map>
 #include <memory>
+#include <mutex>
 #include <mp/config.h>
 #include <mp/proxy.h>
 #include <mp/proxy.capnp.h>
 #include <mp/proxy-io.h>
+#include <mp/type-threadmap.h>
 #include <mp/util.h>
 #include <mp/version.h>
 #include <optional>
@@ -275,6 +277,17 @@ KJ_TEST("Call FooInterface methods")
     KJ_EXPECT(foo->passDouble(1.25) == 1.25);
 
     KJ_EXPECT(foo->passFn([]{ return 10; }) == 10);
+
+    // Methods can have several extra parameters, which can be unnamed. The
+    // client passes 2 and 3 to the `CustomBuildExtraParam` overload in order.
+    // They are not sent to the server, where the `CustomReadExtraParam`
+    // overload in `foo-types.h` returns 7 for both, so this returns
+    // 1 + 7 * 10 + 7 * 100.
+    std::vector<int> client_extras;
+    foo->m_context.loop->testing_hook_misc = [&](std::any value) { client_extras.push_back(std::any_cast<int>(value)); };
+    KJ_EXPECT(foo->passExtras(1, 2, 3) == 771);
+    KJ_EXPECT((client_extras == std::vector<int>{2, 3}));
+    foo->m_context.loop->testing_hook_misc = nullptr;
 
     // Recursive async IPC calls
     KJ_EXPECT(foo->passFn([foo]{
@@ -586,7 +599,7 @@ KJ_TEST("Calling async IPC method, with server disconnect after cleanup")
     // Use testing_hook_async_request_done to trigger a disconnect from the
     // worker thread after it executes an async request but before it returns.
     // Without the bugfix, the m_on_cancel callback would be called at this
-    // point, accessing the cancel_mutex stack variable that had gone out of
+    // point, accessing the request_mutex stack variable that had gone out of
     // scope.
     TestSetup setup;
     ProxyClient<messages::FooInterface>* foo = setup.client.get();
@@ -599,6 +612,83 @@ KJ_TEST("Calling async IPC method, with server disconnect after cleanup")
     };
 
     EXPECT_EXCEPTION(foo->callFnAsync(), "IPC client method call interrupted by disconnect.");
+}
+
+KJ_TEST("Canceling a call queued on a server thread does not fail later calls")
+{
+    // Regression test for a call canceled while it waits for the previous call
+    // on its server thread to start. Canceling it destroyed the fulfiller that
+    // signals the next call it can run, so the next call failed with
+    // "PromiseFulfiller was destroyed without fulfilling the promise".
+    //
+    // Calls A, B, C and D are posted to one server thread. A executes and
+    // blocks, B is posted to the thread behind it, and C waits for B to start.
+    // C is canceled while it waits, then D must still succeed after A and B
+    // run. Requests are only canceled like this, without a disconnect, when a
+    // client drops a call to a method with the `$Cxx.allowCancellation`
+    // annotation, so the test calls ProxyServer<Thread>::post() directly.
+    TestSetup setup;
+    constexpr std::chrono::seconds timeout{30};
+    Connection& connection{*setup.server->m_context.connection};
+    EventLoop& loop{*connection.m_loop};
+
+    std::optional<ThreadMap::Client> thread_map;
+    std::optional<Thread::Client> thread_client;
+    std::promise<ProxyServer<Thread>*> thread_server;
+    loop.sync([&] {
+        thread_map.emplace(kj::heap<ProxyServer<ThreadMap>>(connection));
+        thread_client.emplace(thread_map->makeThreadRequest().send().getResult());
+        loop.m_task_set->add(connection.m_threads.getLocalServer(*thread_client).then([&](kj::Maybe<Thread::Server&> server) {
+            ProxyServer<Thread>* thread{nullptr};
+            KJ_IF_MAYBE(s, server) thread = static_cast<ProxyServer<Thread>*>(s);
+            thread_server.set_value(thread);
+        }));
+    });
+    auto thread_future{thread_server.get_future()};
+    KJ_REQUIRE(thread_future.wait_for(timeout) == std::future_status::ready);
+    ProxyServer<Thread>* thread_ptr{thread_future.get()};
+    KJ_REQUIRE(thread_ptr);
+    ProxyServer<Thread>& thread{*thread_ptr};
+
+    std::promise<void> a_started, a_release;
+    std::shared_future<void> a_released{a_release.get_future()};
+    auto post = [&](char name) {
+        return thread.post<char>([&, name](CancelMonitor&) {
+            if (name == 'A') {
+                a_started.set_value();
+                a_released.wait();
+            }
+            return name;
+        });
+    };
+    std::optional<kj::Promise<char>> call_a, call_c;
+    std::promise<std::string> b_result, d_result;
+    auto track = [&](kj::Promise<char> promise, std::promise<std::string>& result) {
+        loop.m_task_set->add(promise.then(
+            [&result](char) { result.set_value("ok"); },
+            [&result](kj::Exception&& e) { result.set_value(e.getDescription().cStr()); }));
+    };
+    loop.sync([&] { call_a.emplace(post('A')); });
+    KJ_REQUIRE(a_started.get_future().wait_for(timeout) == std::future_status::ready);
+    loop.sync([&] {
+        track(post('B'), b_result);
+        call_c.emplace(post('C'));
+    });
+    loop.sync([&] { call_c.reset(); });
+    loop.sync([&] { track(post('D'), d_result); });
+    a_release.set_value();
+
+    auto b_future{b_result.get_future()};
+    auto d_future{d_result.get_future()};
+    KJ_REQUIRE(b_future.wait_for(timeout) == std::future_status::ready);
+    KJ_REQUIRE(d_future.wait_for(timeout) == std::future_status::ready);
+    KJ_EXPECT(b_future.get() == "ok");
+    KJ_EXPECT(d_future.get() == "ok");
+    loop.sync([&] {
+        call_a.reset();
+        thread_client.reset();
+        thread_map.reset();
+    });
 }
 
 KJ_TEST("Destroying ProxyClient<> with destroy method after peer disconnect")
@@ -1010,6 +1100,316 @@ KJ_TEST("Calling IPC method after destroy and destroy during a call")
 
     // Release bar2.
     loop.sync([&] { bar2.reset(); });
+}
+
+//! Server method implementation for the StopToken tests below that
+//! blocks until stop is requested on its token, so cancellation is the only
+//! way for it to return.
+class WaitForStop
+{
+public:
+    void operator()(StopToken stop_token)
+    {
+        std::mutex mutex;
+        std::condition_variable cv;
+        bool stopped{false};
+        const StopCallback on_stop{stop_token, [&] {
+            const std::scoped_lock lock{mutex};
+            stopped = true;
+            cv.notify_all();
+        }};
+        std::unique_lock<std::mutex> lock{mutex};
+        m_waiting.set_value();
+        cv.wait(lock, [&] { return stopped; });
+        m_done.set_value();
+    }
+
+    std::promise<void> m_waiting;
+    std::promise<void> m_done;
+};
+
+KJ_TEST("An exception from the register_cancel hook is rethrown to the caller")
+{
+    TestSetup setup;
+    ProxyClient<messages::FooInterface>* foo = setup.client.get();
+    // The request is sent before the hook is called, so the hook throwing
+    // must cancel it and return the exception, without leaving the request
+    // running with references to clientInvoke's stack frame.
+    EXPECT_EXCEPTION(foo->passThrowingCancel({}), "register_cancel hook failed");
+
+    // Connection should be unaffected.
+    KJ_EXPECT(foo->add(1, 2) == 3);
+}
+
+KJ_TEST("Requesting stop cancels an in-flight IPC call")
+{
+    TestSetup setup;
+    ProxyClient<messages::FooInterface>* foo = setup.client.get();
+    foo->initThreadMap();
+    auto wait_for_stop{std::make_shared<WaitForStop>()};
+    auto waiting{wait_for_stop->m_waiting.get_future()};
+    auto done{wait_for_stop->m_done.get_future()};
+    setup.server->m_impl->m_stop_fn = std::bind_front(&WaitForStop::operator(), wait_for_stop);
+
+    StopSource stop_source;
+    std::thread stopper([&] {
+        waiting.wait();
+        stop_source.request_stop();
+    });
+    EXPECT_EXCEPTION(foo->callCancelFnAsync(stop_source.get_token()), "IPC client method call interrupted by cancel.");
+    stopper.join();
+    KJ_EXPECT(done.wait_for(std::chrono::minutes{5}) == std::future_status::ready);
+
+    // Connection should be unaffected.
+    KJ_EXPECT(foo->add(1, 2) == 3);
+}
+
+KJ_TEST("Calling with an already stopped token cancels the IPC call")
+{
+    TestSetup setup;
+    ProxyClient<messages::FooInterface>* foo = setup.client.get();
+    foo->initThreadMap();
+    // The request may be canceled before the server starts the method, so it
+    // may not run at all. If it runs, its token is already stopped.
+    setup.server->m_impl->m_stop_fn = std::bind_front(&WaitForStop::operator(), std::make_shared<WaitForStop>());
+
+    StopSource stop_source;
+    stop_source.request_stop();
+    EXPECT_EXCEPTION(foo->callCancelFnAsync(stop_source.get_token()), "IPC client method call interrupted by cancel.");
+
+    // Connection should be unaffected.
+    KJ_EXPECT(foo->add(1, 2) == 3);
+}
+
+KJ_TEST("Requesting stop after an IPC call returns has no effect")
+{
+    TestSetup setup;
+    ProxyClient<messages::FooInterface>* foo = setup.client.get();
+    foo->initThreadMap();
+    bool called{false};
+    setup.server->m_impl->m_stop_fn = [&](StopToken stop_token) {
+        KJ_EXPECT(stop_token.stop_possible());
+        KJ_EXPECT(!stop_token.stop_requested());
+        called = true;
+    };
+
+    StopSource stop_source;
+    foo->callCancelFnAsync(stop_source.get_token());
+    KJ_EXPECT(called);
+    // The stop callback was unregistered when the call returned.
+    stop_source.request_stop();
+
+    // Connection should be unaffected.
+    KJ_EXPECT(foo->add(1, 2) == 3);
+}
+
+KJ_TEST("Methods running on the event loop thread receive a token that is never stopped")
+{
+    TestSetup setup;
+    ProxyClient<messages::FooInterface>* foo = setup.client.get();
+    KJ_EXPECT(!foo->passStopToken({}));
+
+    // Here `passStopToken` returns false because the token never
+    // travels, and since the method runs on the event loop thread, the
+    // server constructs a default stop_token through
+    // `CustomReadExtraParam` which has no state and the implementation
+    // reads it as such, returning `false` back to the client.
+    StopSource stop_source;
+    KJ_EXPECT(!foo->passStopToken(stop_source.get_token()));
+}
+
+KJ_TEST("Requesting stop on one IPC call does not affect other calls")
+{
+    TestSetup setup;
+    ProxyClient<messages::FooInterface>* foo = setup.client.get();
+    foo->initThreadMap();
+    std::mutex mutex;
+    std::condition_variable waiting_cv;
+    int waiting{0};
+    setup.server->m_impl->m_stop_fn = [&](StopToken stop_token) {
+        std::condition_variable cv;
+        bool stopped{false};
+        const StopCallback on_stop{stop_token, [&] {
+            const std::scoped_lock lock{mutex};
+            stopped = true;
+            cv.notify_all();
+        }};
+        std::unique_lock<std::mutex> lock{mutex};
+        ++waiting;
+        waiting_cv.notify_all();
+        cv.wait(lock, [&] { return stopped; });
+    };
+
+    // Calls from different client threads run on different server threads.
+    auto call = [&](StopSource& stop_source, std::promise<void>& canceled) {
+        EXPECT_EXCEPTION(foo->callCancelFnAsync(stop_source.get_token()), "IPC client method call interrupted by cancel.");
+        canceled.set_value();
+    };
+    StopSource stop1, stop2;
+    std::promise<void> canceled1, canceled2;
+    std::thread thread1{call, std::ref(stop1), std::ref(canceled1)};
+    std::thread thread2{call, std::ref(stop2), std::ref(canceled2)};
+    {
+        std::unique_lock<std::mutex> lock{mutex};
+        waiting_cv.wait(lock, [&] { return waiting == 2; });
+    }
+
+    stop1.request_stop();
+    KJ_EXPECT(canceled1.get_future().wait_for(std::chrono::minutes{5}) == std::future_status::ready);
+    auto canceled2_future{canceled2.get_future()};
+    KJ_EXPECT(canceled2_future.wait_for(std::chrono::milliseconds{100}) == std::future_status::timeout);
+
+    stop2.request_stop();
+    KJ_EXPECT(canceled2_future.wait_for(std::chrono::minutes{5}) == std::future_status::ready);
+    thread1.join();
+    thread2.join();
+    KJ_EXPECT(foo->add(1, 2) == 3);
+}
+
+KJ_TEST("Requesting stop while IPC calls complete")
+{
+    // Race requesting stop against calls that return right away, to exercise
+    // the canceler being set and cleared while stop is requested from
+    // another thread. Each call either returns or is canceled.
+    TestSetup setup;
+    ProxyClient<messages::FooInterface>* foo = setup.client.get();
+    foo->initThreadMap();
+    setup.server->m_impl->m_stop_fn = [](StopToken) {};
+    constexpr int calls{200};
+    int returned{0};
+    int canceled{0};
+    for (int i = 0; i < calls; ++i) {
+        StopSource stop_source;
+        std::thread stopper{[&] { stop_source.request_stop(); }};
+        try {
+            foo->callCancelFnAsync(stop_source.get_token());
+            ++returned;
+        } catch (const std::runtime_error& e) {
+            KJ_EXPECT(std::string_view{e.what()} == "IPC client method call interrupted by cancel.");
+            ++canceled;
+        }
+        stopper.join();
+    }
+    KJ_EXPECT(returned + canceled == calls);
+    KJ_EXPECT(foo->add(1, 2) == 3);
+}
+
+KJ_TEST("Disconnecting during an IPC call requests stop on the server")
+{
+    TestSetup setup;
+    ProxyClient<messages::FooInterface>* foo = setup.client.get();
+    foo->initThreadMap();
+    auto wait_for_stop{std::make_shared<WaitForStop>()};
+    auto waiting{wait_for_stop->m_waiting.get_future()};
+    auto done{wait_for_stop->m_done.get_future()};
+    setup.server->m_impl->m_stop_fn = std::bind_front(&WaitForStop::operator(), wait_for_stop);
+
+    std::thread disconnecter{[&] {
+        waiting.wait();
+        setup.server_disconnect();
+    }};
+    // The client did not request stop, so the call fails like any call
+    // interrupted by a disconnect.
+    StopSource stop_source;
+    EXPECT_EXCEPTION(foo->callCancelFnAsync(stop_source.get_token()), "IPC client method call interrupted by disconnect.");
+    disconnecter.join();
+    KJ_EXPECT(done.wait_for(std::chrono::minutes{5}) == std::future_status::ready);
+}
+
+KJ_TEST("Dropping the client promise cancels an executing method")
+{
+    TestSetup setup;
+    constexpr std::chrono::seconds timeout{30};
+    auto wait_for_stop{std::make_shared<WaitForStop>()};
+    auto waiting{wait_for_stop->m_waiting.get_future()};
+    auto done{wait_for_stop->m_done.get_future()};
+    setup.server->m_impl->m_stop_fn = std::bind_front(&WaitForStop::operator(), wait_for_stop);
+    ProxyClient<messages::FooInterface>* foo{setup.client.get()};
+    foo->initThreadMap();
+
+    // Build the request by hand, the way a non-C++ client would. A normal
+    // proxy call cannot drop its promise because `clientInvoke` owns it and
+    // blocks on it.
+    std::optional<capnp::RemotePromise<messages::FooInterface::CallCancelFnAsyncResults>> remote;
+    foo->m_context.loop->sync([&] {
+        auto request{foo->m_client.callCancelFnAsyncRequest()};
+        request.initContext().setThread(
+            foo->m_context.connection->m_thread_map.makeThreadRequest().send().getResult());
+        remote.emplace(request.send());
+    });
+    KJ_REQUIRE(waiting.wait_for(timeout) == std::future_status::ready);
+    KJ_EXPECT(done.wait_for(std::chrono::seconds{0}) == std::future_status::timeout);
+
+    // Abandon the call without disconnecting.
+    foo->m_context.loop->sync([&] { remote.reset(); });
+
+    KJ_EXPECT(done.wait_for(timeout) == std::future_status::ready);
+
+    // Connection should be unaffected.
+    KJ_EXPECT(foo->add(1, 2) == 3);
+}
+
+KJ_TEST("Canceling a queued IPC call does not affect later calls on the same thread")
+{
+    // Regression test for a canceled call waiting for the previous call on its
+    // server thread to start: destroying it destroyed the fulfiller that
+    // signals the next call it can run, so the next call failed with
+    // "PromiseFulfiller was destroyed without fulfilling the promise".
+    //
+    // Send calls A, B, C and D on one server thread with raw requests, the way a
+    // non-libmultiprocess client could. A executes and blocks until it is
+    // canceled, B is posted to the thread behind it, and C waits for B to
+    // start. Dropping C cancels it while it waits, then D must still succeed
+    // after A is canceled and B runs.
+    TestSetup setup;
+    constexpr std::chrono::seconds timeout{30};
+    ProxyClient<messages::FooInterface>* foo{setup.client.get()};
+    foo->initThreadMap();
+    std::atomic<int> calls{0};
+    std::promise<void> first_waiting;
+    setup.server->m_impl->m_stop_fn = [&](StopToken stop_token) {
+        if (++calls > 1) return;
+        std::promise<void> stopped;
+        const StopCallback on_stop{stop_token, [&] { stopped.set_value(); }};
+        first_waiting.set_value();
+        stopped.get_future().wait();
+    };
+
+    using Promise = capnp::RemotePromise<messages::FooInterface::CallCancelFnAsyncResults>;
+    std::optional<Thread::Client> thread;
+    std::optional<Promise> call_a, call_c;
+    std::promise<std::string> b_result, d_result;
+    EventLoop& loop{*foo->m_context.loop};
+    auto send = [&] {
+        auto request{foo->m_client.callCancelFnAsyncRequest()};
+        request.initContext().setThread(*thread);
+        return request.send();
+    };
+    auto track = [&](Promise promise, std::promise<std::string>& result) {
+        loop.m_task_set->add(promise.then(
+            [&result](auto&&) { result.set_value("ok"); },
+            [&result](kj::Exception&& e) { result.set_value(e.getDescription().cStr()); }));
+    };
+    loop.sync([&] {
+        thread.emplace(foo->m_context.connection->m_thread_map.makeThreadRequest().send().getResult());
+        call_a.emplace(send());
+    });
+    KJ_REQUIRE(first_waiting.get_future().wait_for(timeout) == std::future_status::ready);
+    loop.sync([&] {
+        track(send(), b_result);
+        call_c.emplace(send());
+    });
+    loop.sync([&] { call_c.reset(); });
+    loop.sync([&] { track(send(), d_result); });
+    loop.sync([&] { call_a.reset(); });
+
+    auto b_future{b_result.get_future()};
+    auto d_future{d_result.get_future()};
+    KJ_REQUIRE(b_future.wait_for(timeout) == std::future_status::ready);
+    KJ_REQUIRE(d_future.wait_for(timeout) == std::future_status::ready);
+    KJ_EXPECT(b_future.get() == "ok");
+    KJ_EXPECT(d_future.get() == "ok");
+    loop.sync([&] { thread.reset(); });
 }
 
 } // namespace test
