@@ -10,11 +10,9 @@
 #include <capnp/schema.h>
 #include <capnp/schema-parser.h>
 #include <cstdint>
-#include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <functional>
-#include <initializer_list>
 #include <iostream>
 #include <kj/array.h>
 #include <kj/common.h>
@@ -299,6 +297,7 @@ static void Generate(kj::StringPtr src_prefix,
     cpp_server << "// IWYU pragma: no_include <kj/memory.h>\n";
     cpp_server << "// IWYU pragma: no_include <memory>\n";
     cpp_server << "// IWYU pragma: begin_keep\n";
+    cpp_server << "#include <" << include_path << ".h>\n";
     cpp_server << "#include <" << include_path << ".proxy.h>\n";
     cpp_server << "#include <" << include_path << ".proxy-types.h>\n";
     cpp_server << "#include <capnp/generated-header-support.h>\n";
@@ -308,6 +307,7 @@ static void Generate(kj::StringPtr src_prefix,
     cpp_server << "#include <kj/exception.h>\n";
     cpp_server << "#include <kj/tuple.h>\n";
     cpp_server << "#include <mp/proxy.h>\n";
+    cpp_server << "#include <mp/proxy-io.h>\n";
     cpp_server << "#include <mp/util.h>\n";
     cpp_server << "#include <" << PROXY_TYPES << ">\n";
     cpp_server << "// IWYU pragma: end_keep\n\n";
@@ -344,6 +344,14 @@ static void Generate(kj::StringPtr src_prefix,
     cpp_types << "#include <" << include_path << ".h> // IWYU pragma: keep\n";
     cpp_types << "#include <" << include_path << ".proxy.h>\n";
     cpp_types << "#include <" << include_path << ".proxy-types.h> // IWYU pragma: keep\n";
+    // These headers are already included and exported by .proxy-types.h, but
+    // IWYU can still request direct includes. Keep them even when unused so
+    // the generated code accommodates both cases.
+    for (const auto annotation : file_schema.getProto().getAnnotations()) {
+        if (annotation.getId() == INCLUDE_TYPES_ANNOTATION_ID) {
+            cpp_types << "#include \"" << annotation.getValue().getText() << "\" // IWYU pragma: keep\n";
+        }
+    }
     cpp_types << "#include <" << PROXY_TYPES << ">\n\n";
     cpp_types << "namespace mp {\n";
 

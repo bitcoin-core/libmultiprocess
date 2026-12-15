@@ -11,12 +11,13 @@
 
 let
   lib  = pkgs.lib;
-  llvmBase = crossPkgs.llvmPackages_21;
-  llvm = llvmBase // lib.optionalAttrs (libcxxSanitizers != null) {
+  useLlvm = enableLibcxx || (gccVersion == null && !minimal);
+  llvmBase = if useLlvm then crossPkgs.llvmPackages_23 else null;
+  llvm = if useLlvm then llvmBase // lib.optionalAttrs (libcxxSanitizers != null) {
     libcxx = llvmBase.libcxx.override {
       devExtraCmakeFlags = [ "-DLLVM_USE_SANITIZER=${libcxxSanitizers}" ];
     };
-  };
+  } else null;
   capnprotoHashes = {
     "0.9.0" = "sha256-yhbDcWUe6jp5PbIXzn5EoKabXiWN8lnS08hyfxUgEQ0=";
     "0.9.2" = "sha256-BspWOPZcP5nCTvmsDE62Zutox+aY5pw42d6hpH3v4cM=";
@@ -81,14 +82,14 @@ in crossPkgs.mkShell {
     automake
     cmakeBuild
     git
-    include-what-you-use
     libtool
     ninja
     pkg-config
-  ] ++ lib.optional (gcc != null) gcc ++ lib.optionals (!minimal) [
+  ] ++ lib.optionals useLlvm [
+    include-what-you-use
     clang
     clang-tools
-  ];
+  ] ++ lib.optional (gcc != null) gcc;
 
   CC = if gcc == null then null else "${gcc}/bin/gcc";
   CXX = if gcc == null then null else "${gcc}/bin/g++";

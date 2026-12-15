@@ -10,7 +10,10 @@
 #include <chrono>
 #include <compare>
 #include <condition_variable>
-#include <cstring>
+// Keep the standard header for size_t, even though unistd.h also exposes it.
+#include <cstddef> // IWYU pragma: keep
+// IWYU with libstdc++ attributes a transitive memcpy use to this file; with libc++ it does not.
+#include <cstring> // IWYU pragma: keep
 #include <future>
 #include <functional>
 #include <kj/async.h>
