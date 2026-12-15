@@ -87,6 +87,7 @@ in crossPkgs.mkShell {
     pkg-config
   ] ++ lib.optional (gcc != null) gcc ++ lib.optionals (!minimal) [
     clang
+    valgrind
     clang-tools
   ];
 
