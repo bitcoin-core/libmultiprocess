@@ -80,8 +80,15 @@ function(target_capnp_sources target include_prefix)
   get_property(mp_include_dir GLOBAL PROPERTY MP_INCLUDE_DIR)
   set(generated_headers "")
   foreach(capnp_file IN LISTS TCS_UNPARSED_ARGUMENTS)
+    # List generated .c++ files as BYPRODUCTS, not OUTPUTS, so the command is
+    # attached only to the ${target}_headers custom target below, not also to
+    # ${target}, which compiles the .c++ files. CMake attaches a custom command
+    # to every target that lists one of its OUTPUTS as a source, and CMake 4.5
+    # warns about a command attached to two targets if the generated headers
+    # are installed (https://github.com/bitcoin-core/libmultiprocess/issues/397).
     add_custom_command(
-      OUTPUT ${capnp_file}.c++ ${capnp_file}.h ${capnp_file}.proxy-client.c++ ${capnp_file}.proxy-types.h ${capnp_file}.proxy-server.c++ ${capnp_file}.proxy-types.c++ ${capnp_file}.proxy.h
+      OUTPUT ${capnp_file}.h ${capnp_file}.proxy-types.h ${capnp_file}.proxy.h
+      BYPRODUCTS ${capnp_file}.c++ ${capnp_file}.proxy-client.c++ ${capnp_file}.proxy-server.c++ ${capnp_file}.proxy-types.c++
       COMMAND ${MPGEN_BINARY} ${CMAKE_CURRENT_SOURCE_DIR} ${include_prefix} ${CMAKE_CURRENT_SOURCE_DIR}/${capnp_file} ${TCS_IMPORT_PATHS} ${mp_include_dir}
       DEPENDS ${capnp_file} ${MPGEN_BINARY}
       VERBATIM
@@ -98,7 +105,7 @@ function(target_capnp_sources target include_prefix)
         ${CMAKE_CURRENT_BINARY_DIR}/${capnp_file}.proxy-types.c++
       )
     endif()
-    list(APPEND generated_headers ${capnp_file}.h)
+    list(APPEND generated_headers ${capnp_file}.h ${capnp_file}.proxy-types.h ${capnp_file}.proxy.h)
   endforeach()
 
   # Translate include_prefix from a source path to a binary path and add it as a
@@ -114,13 +121,16 @@ function(target_capnp_sources target include_prefix)
     target_link_libraries(${target} PRIVATE Libmultiprocess::multiprocess)
   endif()
 
-  # Add a custom target that can be specified as a dependency of c++ targets
-  # that include generated headers. It can be necessary to specify these
-  # dependencies explicitly because while cmake detect dependencies of non
-  # generated files on generated headers, it does not reliably detect
-  # dependencies of generated headers on other generated headers.
+  # Add a custom target that runs the code generator. ${target} depends on it
+  # so the generated .c++ files exist before they are compiled, and it can also
+  # be specified as a dependency of c++ targets that include generated headers.
+  # It can be necessary to specify these dependencies explicitly because while
+  # cmake detect dependencies of non generated files on generated headers, it
+  # does not reliably detect dependencies of generated headers on other
+  # generated headers.
   if(NOT TARGET "${target}_headers")
     add_custom_target("${target}_headers" DEPENDS ${generated_headers})
+    add_dependencies(${target} "${target}_headers")
   else()
     # target_capnp_sources can be called more than once for the same target,
     # for example to add optional schemas or schemas with a different include
@@ -132,5 +142,6 @@ function(target_capnp_sources target include_prefix)
     string(MD5 headers_hash "${CMAKE_CURRENT_SOURCE_DIR};${generated_headers}")
     add_custom_target(${target}_headers_${headers_hash} DEPENDS ${generated_headers})
     add_dependencies(${target}_headers ${target}_headers_${headers_hash})
+    add_dependencies(${target} ${target}_headers_${headers_hash})
   endif()
 endfunction()
