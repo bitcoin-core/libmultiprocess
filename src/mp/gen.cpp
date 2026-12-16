@@ -42,7 +42,7 @@ constexpr uint64_t COUNT_ANNOTATION_ID = 0xd02682b319f69b38ull;     // From prox
 constexpr uint64_t EXCEPTION_ANNOTATION_ID = 0x996a183200992f88ull; // From proxy.capnp
 constexpr uint64_t NAME_ANNOTATION_ID = 0xb594888f63f4dbb9ull;      // From proxy.capnp
 constexpr uint64_t SKIP_ANNOTATION_ID = 0x824c08b82695d8ddull;      // From proxy.capnp
-constexpr uint64_t RETVAL_ANNOTATION_ID = 0xa0a79000954f12d1ull;     // From proxy.capnp
+constexpr uint64_t RETVAL_ANNOTATION_ID = 0xa0a79000954f12d1ull;    // From proxy.capnp
 
 template <typename Reader>
 static bool AnnotationExists(const Reader& reader, uint64_t id)
@@ -186,7 +186,6 @@ struct FieldList
                         COUNT_ANNOTATION_ID, &count);
             }
         }
-
 
         if (inserted.second && !field.retval && !field.exception.size()) {
             field.args = count;
