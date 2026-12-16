@@ -13,6 +13,7 @@
 #include <atomic>
 #include <capnp/capability.h>
 #include <capnp/common.h> // IWYU pragma: keep
+#include <capnp/rpc-twoparty.h>
 #include <capnp/rpc.h>
 #include <condition_variable>
 #include <functional>
@@ -87,7 +88,7 @@ void EventLoopRef::reset()
     }
 }
 
-ProxyContext::ProxyContext(Connection* connection) : connection(connection), loop{*connection->m_loop} {}
+ProxyContext::ProxyContext(Connection* connection) : connection(connection->shared_from_this()), loop{*connection->m_loop} {}
 
 Connection::~Connection() noexcept(false)
 {
@@ -97,6 +98,28 @@ Connection::~Connection() noexcept(false)
     // by a TwoPartyVatNetwork::onDisconnect callback directly from the event
     // loop thread.
     assert(std::this_thread::get_id() == m_loop->m_thread_id);
+    disconnect();
+}
+
+Connection::Tracker Connection::disconnect()
+{
+    // Disconnecting triggers I/O and tears down capnp state, so it must run on
+    // the event loop thread, like the destructor.
+    assert(std::this_thread::get_id() == m_loop->m_thread_id);
+
+    // m_network is reset at the end of teardown below, so treat it being null
+    // as the "already disconnected" state: a second call (including the one
+    // from the destructor) is a no-op.
+    if (!m_network) return makeTracker();
+
+    // Severing the network below makes afterDisconnect handlers run on a later
+    // event loop turn, the same way they do after a remote disconnect, and
+    // the _Serve handler removes the connection from
+    // EventLoop::m_incoming_connections. This way a caller only needs to call
+    // disconnect(), and does not need to remove the connection itself, which
+    // it could not safely do anyway while iterating over the list. Callers
+    // that want to wait for in-flight calls to finish wait on the returned
+    // tracker.
 
     // Try to cancel any calls that may be executing.
     m_canceler.cancel("Interrupted by disconnect");
@@ -142,73 +165,70 @@ Connection::~Connection() noexcept(false)
         }
     }
 
-    // ProxyClient cleanup handlers are in sync list, and ProxyServer cleanup
-    // handlers are in the async list.
+    // Run cleanup functions registered with addSyncCleanup(). These remove
+    // this connection's ProxyClient<Thread> entries from per-thread connection
+    // maps (see SetThread). The removal must happen eagerly here rather than
+    // whenever the owning threads next touch their maps, because the owning
+    // threads might never touch them again, and surviving entries would hold
+    // this Connection object -- and through its EventLoopRef the event loop --
+    // alive indefinitely.
     //
-    // The ProxyClient cleanup handlers are synchronous because they are fast
-    // and don't do anything besides release capnp resources and reset state so
-    // future calls to client methods immediately throw exceptions instead of
-    // trying to communicate across the socket. The synchronous callbacks set
-    // ProxyClient capability pointers to null, so new method calls on client
-    // objects fail without triggering i/o or relying on event loop which may go
-    // out of scope or trigger obscure capnp i/o errors.
-    //
-    // The ProxyServer cleanup handlers call user defined destructors on the server
-    // object, which can run arbitrary blocking bitcoin code so they have to run
-    // asynchronously in a different thread. The asynchronous cleanup functions
-    // intentionally aren't started until after the synchronous cleanup
-    // functions run, so client objects are fully disconnected before bitcoin
-    // code in the destructors are run. This way if the bitcoin code tries to
-    // make client requests the requests will just fail immediately instead of
-    // sending i/o or accessing the event loop.
-    //
-    // The context where Connection objects are destroyed and this destructor is invoked
-    // is different depending on whether this is an outgoing connection being used
-    // to make an Init.makeX call() (e.g. Init.makeNode or Init.makeWalletClient) or an incoming
-    // connection implementing the Init interface and handling the Init.makeX() calls.
-    //
-    // Either way when a connection is closed, capnp behavior is to call all
-    // ProxyServer object destructors first, and then trigger a
-    // TwoPartyVatNetwork::onDisconnect callback.
-    //
-    // On incoming side of the connection, the TwoPartyVatNetwork::onDisconnect
-    // callback is written to delete the Connection object from the
-    // m_incoming_connections list and call this destructor.
-    //
-    // On the outgoing side, the Connection object is heap-allocated and owned
-    // by a top-level ProxyClient object. In this case, the
-    // TwoPartyVatNetwork::onDisconnect handler deletes the Connection object
-    // directly, calling this destructor, and loop below sets Connection
-    // pointers in all associated ProxyClient objects to null.
-    //
-    // Either way disconnect code runs in the event loop thread and called both
-    // on clean and unclean shutdowns. In unclean shutdown case when the
-    // connection is broken, sync and async cleanup lists will be filled with
-    // callbacks. In the clean shutdown case both lists will be empty.
-    Lock lock{m_loop->m_mutex};
-    while (!m_sync_cleanup_fns.empty()) {
-        CleanupList fn;
-        fn.splice(fn.begin(), m_sync_cleanup_fns, m_sync_cleanup_fns.begin());
-        Unlock(lock, fn.front());
+    // Other proxy objects associated with this connection do not need to be
+    // notified about the disconnect. Interface ProxyClient objects hold shared
+    // ownership of this Connection object, and their capability handles remain
+    // safe to hold and release after the disconnect (calls made through them
+    // just fail with "IPC client method called after disconnect" errors, see
+    // clientInvoke), so they are simply destroyed whenever the application
+    // code owning them gets around to it. ProxyServer objects that are not
+    // kept alive by in-flight calls are destroyed by the m_rpc_system.reset()
+    // call above; destructors of the m_impl objects they wrap can run
+    // arbitrary blocking application code, so ~ProxyServerBase schedules those
+    // on the EventLoop::m_async_fns worker thread instead of running them
+    // here, where they could deadlock the event loop thread.
+    {
+        Lock lock{m_loop->m_mutex};
+        while (!m_sync_cleanup_fns.empty()) {
+            CleanupList fn;
+            fn.splice(fn.begin(), m_sync_cleanup_fns, m_sync_cleanup_fns.begin());
+            Unlock(lock, fn.front());
+        }
     }
+
+    // Release Thread capabilities so idle worker threads are stopped and
+    // joined at disconnect time, whether or not this object is destroyed right
+    // away. (A worker thread currently executing a call body is unaffected:
+    // its ProxyServer<Thread> object is pinned by the post() call and released
+    // when the body finishes.)
+    m_thread_pool.clear();
+    m_thread_map = nullptr;
+
+    // Destroy the network and close the stream so the peer observes the
+    // disconnect, reading EOF and failing its outstanding calls with
+    // DISCONNECTED errors. This has to be explicit because when disconnect()
+    // is called without destroying this object, nothing else severs the
+    // transport: m_rpc_system.reset() above stops reading from the stream but
+    // does not reliably close it. The network is destroyed first since it
+    // references the stream.
+    m_network.reset();
+    m_stream = nullptr;
+    return makeTracker();
 }
 
-CleanupIt Connection::addSyncCleanup(std::function<void()> fn)
+CleanupIt Connection::onDisconnect(std::function<void()> fn)
 {
     const Lock lock(m_loop->m_mutex);
     // Add cleanup callbacks to the front of list, so sync cleanup functions run
     // in LIFO order. This is a good approach because sync cleanup functions are
-    // added as client objects are created, and it is natural to clean up
-    // objects in the reverse order they were created. In practice, however,
-    // order should not be significant because the cleanup callbacks run
-    // synchronously in a single batch when the connection is broken, and they
-    // only reset the connection pointers in the client objects without actually
-    // deleting the client objects, or update ListenConnections max_connections
-    // bookkeeping.
+    // added as objects are created, and it is natural to clean up objects in
+    // the reverse order they were created. In practice, however, order should
+    // not be significant because the cleanup callbacks run synchronously in a
+    // single batch when the connection is disconnected, and each one acts on
+    // independent state: removing a map entry (see SetThread) or decrementing
+    // a listener's active-connection counter (see _Serve).
     return m_sync_cleanup_fns.emplace(m_sync_cleanup_fns.begin(), std::move(fn));
 }
 
-void Connection::removeSyncCleanup(CleanupIt it)
+void Connection::cancelOnDisconnect(CleanupIt it)
 {
     // Require cleanup functions to be removed on the event loop thread to avoid
     // needing to deal with them being removed in the middle of a disconnect.
@@ -340,7 +360,13 @@ std::tuple<ConnThread, bool> SetThread(GuardedRef<ConnThreads> threads, Connecti
     }
     if (inserted) {
         thread->second.emplace(make_thread(), connection, /* destroy_connection= */ false);
-        thread->second->m_disconnect_cb = connection->addSyncCleanup([threads, connection] {
+        // Register a cleanup callback eagerly removing this entry from the map
+        // when the connection is disconnected. This cannot be left to the
+        // thread owning the map, which might never touch the map again; a
+        // surviving entry would hold the disconnected Connection object -- and
+        // through its EventLoopRef the event loop -- alive indefinitely. See
+        // Connection::disconnect.
+        thread->second->m_disconnect_cb = connection->onDisconnect([threads, connection] {
             // Remove and destroy this connection's map entry, unless the
             // thread owning the map is exiting and ~ThreadContext already took
             // the entry, in which case that thread destroys it. Look the entry
@@ -377,15 +403,25 @@ ProxyClient<Thread>::~ProxyClient()
     // connection is broken there is not a race between this thread trying to
     // remove the callback and the disconnect handler attempting to call it.
     m_context.loop->sync([&]() {
-        // Skip if the connection was destroyed while this thread waited
-        // for the event loop: ~Connection has already run and freed the
-        // cleanup list m_disconnect_cb points into, and the ProxyClientBase
-        // disconnect callback has nulled m_context.connection. (The
-        // SetThread callback resets m_disconnect_cb only when it finds
-        // this object in the thread map, so if ~ThreadContext took the
-        // entry first, m_disconnect_cb is still set here.)
-        if (m_disconnect_cb && m_context.connection) {
-            m_context.connection->removeSyncCleanup(*m_disconnect_cb);
+        // Check connection->disconnected() in addition to m_disconnect_cb:
+        // if the connection was disconnected while this thread was waiting
+        // for the event loop, Connection::disconnect() has already run and
+        // freed every m_sync_cleanup_fns node, including the one
+        // m_disconnect_cb points at, so the iterator is dangling and must
+        // not be passed to cancelOnDisconnect. disconnect() runs to
+        // completion on the event loop thread without interleaving with
+        // this posted lambda, so disconnected() is true here exactly when
+        // the node has already been freed.
+        //
+        // m_disconnect_cb can be set here even though disconnect() freed
+        // the node: the SetThread callback only resets m_disconnect_cb when
+        // it still finds this object in the thread map (see SetThread); if
+        // ~ThreadContext extracted the map entry first, the callback
+        // returns early and leaves m_disconnect_cb set. Before this
+        // object's connection ownership was made shared, m_context.connection
+        // was nulled on disconnect and this check keyed off that instead.
+        if (m_disconnect_cb && !m_context.connection->disconnected()) {
+            m_context.connection->cancelOnDisconnect(*m_disconnect_cb);
         }
     });
 }
