@@ -162,8 +162,9 @@ struct FieldList
             field.result_is_set = true;
         }
 
-
-        const bool is_retval = !param && (field_name == kj::StringPtr{"result"} || AnnotationExists(schema_field.getProto(), RETVAL_ANNOTATION_ID));
+        const bool retval_annotation = AnnotationExists(schema_field.getProto(), RETVAL_ANNOTATION_ID);
+        if (param && retval_annotation) throw std::runtime_error("$Proxy.retval annotation is only allowed on result fields");
+        const bool is_retval = !param && (field_name == kj::StringPtr{"result"} || retval_annotation);
         if (is_retval) {
             field.retval = true;
             // Can't have 2 results returned from a single method
