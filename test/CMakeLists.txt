@@ -39,4 +39,21 @@ if(BUILD_TESTING AND TARGET CapnProto::kj-test)
 
   add_dependencies(mptests mptest)
   add_test(NAME mptest COMMAND mptest)
+
+  # Check that mpgen rejects invalid schemas with the expected error. Valid
+  # schemas are covered by foo.capnp.
+  if(MPGEN_EXECUTABLE)
+    set(mpgen_command "${MPGEN_EXECUTABLE}")
+  else()
+    set(mpgen_command mpgen)
+  endif()
+  function(add_mpgen_error_test name error)
+    add_test(NAME mpgen_${name}
+      COMMAND ${mpgen_command} ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/mp/test/invalid/${name}.capnp ${PROJECT_SOURCE_DIR}/include
+      WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
+    set_tests_properties(mpgen_${name} PROPERTIES PASS_REGULAR_EXPRESSION "${error}")
+  endfunction()
+  add_mpgen_error_test(retval_param "retval annotation is only allowed on result fields")
+  add_mpgen_error_test(multiple_retval "Multiple return value fields")
 endif()
