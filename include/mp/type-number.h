@@ -61,13 +61,22 @@ decltype(auto) CustomReadField(TypeList<LocalType>,
     Input&& input,
     ReadDest&& read_dest)
 {
+    // Reject values that don't fit the enum's underlying type, like the
+    // integer overload below does, instead of letting the cast silently
+    // truncate them to a different, possibly valid, enum value. Values that
+    // fit but don't name an enumerator are passed through, since there is no
+    // generic way to check them, so callers still need to validate those.
+    auto value = input.get();
+    if (!std::in_range<std::underlying_type_t<LocalType>>(value)) {
+        throw std::range_error("out of bound enum received");
+    }
     // Disable clang-tidy out-of-range enum value check which triggers when
     // using an enum type that does not have a 0 value. The check correctly
     // triggers when it detects that Cap'n Proto returns 0 when reading an
     // integer field that is unset. But the warning is spurious because the
     // corresponding BuildField call should never leave the field unset.
     // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange)
-    return read_dest.construct(static_cast<LocalType>(input.get()));
+    return read_dest.construct(static_cast<LocalType>(value));
 }
 
 template <typename LocalType, typename Input, typename ReadDest>
