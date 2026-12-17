@@ -1,17 +1,17 @@
 { pkgs ? import <nixpkgs> {}
-, crossPkgs ? import <nixpkgs> {}
+, crossConfig ? null # Nixpkgs crossSystem.config; uses GCC/libstdc++, incompatible with enableLibcxx
+, crossPkgs ? import <nixpkgs> (if crossConfig == null then {} else { crossSystem = { config = crossConfig; }; })
 , enableLibcxx ? false # Whether to use libc++ toolchain and libraries instead of libstdc++
-, minimal ? false # Whether to create minimal shell without extra tools (faster when cross compiling)
 , capnprotoVersion ? null
 , capnprotoSanitizers ? null # Optional sanitizers to build cap'n proto with
 , cmakeVersion ? null
-, gccVersion ? null
+, gccVersion ? null # Uses libstdc++; incompatible with enableLibcxx
 , libcxxSanitizers ? null # Optional LLVM_USE_SANITIZER value to use for libc++, see https://llvm.org/docs/CMake.html
 }:
 
 let
   lib  = pkgs.lib;
-  useLlvm = enableLibcxx || (gccVersion == null && !minimal);
+  useLlvm = enableLibcxx || (gccVersion == null && crossConfig == null);
   llvmBase = if useLlvm then crossPkgs.llvmPackages_23 else null;
   llvm = if useLlvm then llvmBase // lib.optionalAttrs (libcxxSanitizers != null) {
     libcxx = llvmBase.libcxx.override {

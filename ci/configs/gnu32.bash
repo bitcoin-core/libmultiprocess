@@ -3,8 +3,7 @@ CI_DIR=build-gnu32
 # Cache the heaviest Nix job to stay within GitHub's cache budget.
 CI_CACHE_NIX_STORE=true
 NIX_ARGS=(
-  --arg minimal true
-  --arg crossPkgs 'import <nixpkgs> { crossSystem = { config = "i686-unknown-linux-gnu"; }; }'
+  --argstr crossConfig i686-unknown-linux-gnu
 )
 export CXXFLAGS="-Werror -Wall -Wextra -Wpedantic -Wunused -Wunused-const-variable"
 CMAKE_ARGS=(-G Ninja)
