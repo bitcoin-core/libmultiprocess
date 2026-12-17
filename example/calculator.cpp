@@ -10,6 +10,8 @@
 #include <fstream>
 #include <functional>
 #include <iostream>
+// IWYU with libstdc++ reports a proxy's internal list iterator here.
+#include <list> // IWYU pragma: keep
 #include <kj/common.h>
 #include <kj/memory.h>
 #include <memory>

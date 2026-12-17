@@ -5,13 +5,15 @@
 #ifndef MP_PROXY_H
 #define MP_PROXY_H
 
+// IWYU 0.27 can incorrectly suggest including this header from itself for ProxyClient.
+// IWYU pragma: no_include "mp/proxy.h"
 #include <mp/util.h>
 
 #include <cassert>
 #include <functional>
 #include <list>
 #include <memory>
-#include <stddef.h>
+#include <cstddef>
 #include <tuple>
 #include <type_traits>
 #include <utility>

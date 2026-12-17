@@ -21,6 +21,8 @@
 #include <condition_variable>
 #include <cstring> // IWYU pragma: keep
 #include <future>
+// IWYU with libstdc++ reports a proxy's internal list iterator here.
+#include <list> // IWYU pragma: keep
 #include <memory>
 #include <mutex>
 #include <optional>

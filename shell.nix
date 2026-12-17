@@ -1,22 +1,23 @@
 { pkgs ? import <nixpkgs> {}
-, crossPkgs ? import <nixpkgs> {}
+, crossConfig ? null # Nixpkgs crossSystem.config; uses GCC/libstdc++, incompatible with enableLibcxx
+, crossPkgs ? import <nixpkgs> (if crossConfig == null then {} else { crossSystem = { config = crossConfig; }; })
 , enableLibcxx ? false # Whether to use libc++ toolchain and libraries instead of libstdc++
-, minimal ? false # Whether to create minimal shell without extra tools (faster when cross compiling)
 , capnprotoVersion ? null
 , capnprotoSanitizers ? null # Optional sanitizers to build cap'n proto with
 , cmakeVersion ? null
-, gccVersion ? null
+, gccVersion ? null # Uses libstdc++; incompatible with enableLibcxx
 , libcxxSanitizers ? null # Optional LLVM_USE_SANITIZER value to use for libc++, see https://llvm.org/docs/CMake.html
 }:
 
 let
   lib  = pkgs.lib;
-  llvmBase = crossPkgs.llvmPackages_21;
-  llvm = llvmBase // lib.optionalAttrs (libcxxSanitizers != null) {
+  useLlvm = enableLibcxx || (gccVersion == null && crossConfig == null);
+  llvmBase = if useLlvm then crossPkgs.llvmPackages_23 else null;
+  llvm = if useLlvm then llvmBase // lib.optionalAttrs (libcxxSanitizers != null) {
     libcxx = llvmBase.libcxx.override {
       devExtraCmakeFlags = [ "-DLLVM_USE_SANITIZER=${libcxxSanitizers}" ];
     };
-  };
+  } else null;
   capnprotoHashes = {
     "0.9.0" = "sha256-yhbDcWUe6jp5PbIXzn5EoKabXiWN8lnS08hyfxUgEQ0=";
     "0.9.2" = "sha256-BspWOPZcP5nCTvmsDE62Zutox+aY5pw42d6hpH3v4cM=";
@@ -81,14 +82,14 @@ in crossPkgs.mkShell {
     automake
     cmakeBuild
     git
-    include-what-you-use
     libtool
     ninja
     pkg-config
-  ] ++ lib.optional (gcc != null) gcc ++ lib.optionals (!minimal) [
+  ] ++ lib.optionals useLlvm [
+    include-what-you-use
     clang
     clang-tools
-  ];
+  ] ++ lib.optional (gcc != null) gcc;
 
   CC = if gcc == null then null else "${gcc}/bin/gcc";
   CXX = if gcc == null then null else "${gcc}/bin/g++";

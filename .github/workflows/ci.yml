@@ -137,7 +137,7 @@ jobs:
     runs-on: ubuntu-latest
 
     env:
-      CI_NIXPKGS_CHANNEL: nixos-26.05
+      CI_NIXPKGS_CHANNEL: nixos-26.11
       CI_NIX_CONFIG: |
         keep-env-derivations = true
         keep-outputs = true
