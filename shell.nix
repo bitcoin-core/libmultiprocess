@@ -88,6 +88,7 @@ in crossPkgs.mkShell {
   ] ++ lib.optionals useLlvm [
     include-what-you-use
     clang
+    valgrind
     clang-tools
   ] ++ lib.optional (gcc != null) gcc;
 
