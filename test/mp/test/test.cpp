@@ -705,25 +705,46 @@ KJ_TEST("Destroying ProxyClient<> with destroy method after peer disconnect")
     setup.client_disconnect();
 }
 
+//! Regression test for a deadlock when the client disconnects after receiving
+//! the destroy() call for a callback parameter, which the server sends when it
+//! destroys the parameter after the method returns. The server used to destroy
+//! it with cancel_lock held, so the worker thread waited for the event loop
+//! thread to send destroy(), while the event loop thread, handling the
+//! disconnect, waited for cancel_lock in on_cancel. Fixed in
+//! https://github.com/bitcoin-core/libmultiprocess/pull/406.
+//!
+//! This test reproduces the deadlock itself instead of relying on a check that
+//! cancel_lock is not held, so it keeps covering this case if cancel_lock is
+//! replaced. Limitations: a regression makes it hang instead of fail; it
+//! assumes destroy() is the first request the client starts after the callback
+//! returns; and it only covers a disconnect, not a connected client canceling
+//! the request.
+//!
+//! call_method calls a server method with a callback that sets `called`. The
+//! method must not take ownership of the callback: a method taking it by value,
+//! like passFn or callbackShared, destroys it itself, after cancel_lock is
+//! released, so it would not exercise this code. The tests below pass an
+//! interface by reference and a std::function by rvalue reference, which go
+//! through the two PassField overloads that destroy parameters.
+static void TestDisconnectWhileDestroyingCallback(const std::function<int(ProxyClient<messages::FooInterface>&, std::atomic<bool>& called)>& call_method)
+{
+    TestSetup setup{/*client_owns_connection=*/false};
+    ProxyClient<messages::FooInterface>* foo = setup.client.get();
+    foo->initThreadMap();
+
+    // Disconnect when the client starts the next request after the callback,
+    // which is the server's destroy() call.
+    std::atomic<bool> called{false};
+    EventLoop& loop = *setup.server->m_context.connection->m_loop;
+    loop.testing_hook_async_request_start = [&] {
+        if (called.exchange(false)) setup.client_disconnect();
+    };
+
+    EXPECT_EXCEPTION(call_method(*foo, called), "IPC client method call interrupted by disconnect.");
+}
+
 KJ_TEST("Disconnecting while the server destroys a callback")
 {
-    // Regression test for a deadlock when the client disconnects after
-    // receiving the destroy() call for a callback parameter, which the server
-    // sends when it destroys the parameter after the method returns. The server
-    // used to destroy it with cancel_lock held, so the worker thread waited for
-    // the event loop thread to send destroy(), while the event loop thread,
-    // handling the disconnect, waited for cancel_lock in on_cancel. Fixed in
-    // https://github.com/bitcoin-core/libmultiprocess/pull/406.
-    //
-    // This test reproduces the deadlock itself instead of relying on a check
-    // that cancel_lock is not held, so it keeps covering this case if
-    // cancel_lock is replaced. Limitations: a regression makes it hang instead
-    // of fail; it assumes destroy() is the first request the client starts
-    // after call() returns; and it only covers a disconnect, not a connected
-    // client canceling the request. The callback needs to be passed by
-    // reference: a method taking it by value, like passFn or callbackShared,
-    // destroys it itself, after cancel_lock is released, so it would not
-    // exercise this code.
     class Callback : public FooCallback
     {
     public:
@@ -735,21 +756,17 @@ KJ_TEST("Disconnecting while the server destroys a callback")
         }
         std::atomic<bool>& m_called;
     };
+    TestDisconnectWhileDestroyingCallback([](auto& foo, auto& called) {
+        Callback callback{called};
+        return foo.callback(callback, 1);
+    });
+}
 
-    TestSetup setup{/*client_owns_connection=*/false};
-    ProxyClient<messages::FooInterface>* foo = setup.client.get();
-    foo->initThreadMap();
-
-    // Disconnect when the client starts the next request after call(), which
-    // is the server's destroy() call.
-    std::atomic<bool> called{false};
-    EventLoop& loop = *setup.server->m_context.connection->m_loop;
-    loop.testing_hook_async_request_start = [&] {
-        if (called.exchange(false)) setup.client_disconnect();
-    };
-
-    Callback callback{called};
-    EXPECT_EXCEPTION(foo->callback(callback, 1), "IPC client method call interrupted by disconnect.");
+KJ_TEST("Disconnecting while the server destroys a std::function")
+{
+    TestDisconnectWhileDestroyingCallback([](auto& foo, auto& called) {
+        return foo.passFnRef([&] { called = true; return 1; });
+    });
 }
 
 KJ_TEST("Make simultaneous IPC calls on single remote thread")
