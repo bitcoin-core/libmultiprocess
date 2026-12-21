@@ -20,6 +20,7 @@
 #include <fcntl.h>
 #include <functional>
 #include <future>
+#include <kj/array.h>
 #include <kj/async.h>
 #include <kj/async-io.h>
 #include <kj/common.h>
@@ -40,15 +41,12 @@
 #include <mp/util.h>
 #include <mp/version.h>
 #include <optional>
-#include <poll.h>
 #include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <sys/types.h>
 #include <thread>
 #include <type_traits>
-#include <unistd.h>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -964,16 +962,19 @@ KJ_TEST("Connection is deleted when registering the client disconnect handler th
 
     // Deleting the connection closes sockets[0], so after reading what the
     // client already sent (its bootstrap request), the peer reads EOF. If the
-    // connection leaked, poll() times out instead.
-    ssize_t n;
-    do {
-        pollfd pfd{.fd = sockets[1], .events = POLLIN, .revents = 0};
-        KJ_ASSERT(poll(&pfd, 1, /*timeout=*/10000) == 1);
-        char buf[256];
-        n = read(sockets[1], buf, sizeof(buf));
-    } while (n > 0);
-    KJ_EXPECT(n == 0);
-    close(sockets[1]);
+    // connection leaked, EOF never comes and the wait below times out.
+    std::promise<void> eof;
+    Stream peer;
+    kj::Promise<void> read_peer{nullptr};
+    loop.sync([&] {
+        peer = MakeStream(loop, sockets[1]);
+        read_peer = peer->readAllBytes().then([&](kj::Array<kj::byte>) { eof.set_value(); }).eagerlyEvaluate(nullptr);
+    });
+    KJ_EXPECT(eof.get_future().wait_for(std::chrono::seconds{30}) == std::future_status::ready);
+    loop.sync([&] {
+        read_peer = nullptr;
+        peer = nullptr;
+    });
 }
 
 KJ_TEST("Call async IPC method without thread or pool errors correctly")
