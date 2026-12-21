@@ -300,7 +300,12 @@ auto WrapSocket(SocketId socket, Fn&& fn) -> decltype(fn())
         return fn();
     } catch (const std::bad_alloc&) {
         // No KJ object owns the socket, so close it while rethrowing.
+#ifndef WIN32
         kj::AutoCloseFd owner{socket};
+#else
+        // Ignore errors, so the std::bad_alloc is rethrown.
+        closesocket(socket);
+#endif
         throw;
     }
 }

@@ -11,6 +11,24 @@
 
 let
   lib  = pkgs.lib;
+  # Whether this is a Windows cross shell (crossConfig x86_64-w64-mingw32).
+  windows = crossPkgs.stdenv.hostPlatform.isWindows;
+  # MCF thread runtime used for Windows builds and tests. Pinned to a release
+  # newer than the 2.3.x in nixos-26.05, because mcfgthread before 2.4 hangs
+  # mptest's "Thread exiting while its connection is destroyed" test (fixed by
+  # mcfgthread commit ca3396fb, which stopped running thread-local destructors
+  # under the DLL loader lock); see the comment there. Overriding only this package (not the cross stdenv's copy)
+  # avoids rebuilding the cross compiler; the 2.x DLLs are ABI compatible.
+  mcfgthreads = crossPkgs.windows.mcfgthreads.overrideAttrs (old: {
+    version = "2.5-ga.1";
+    src = pkgs.fetchFromGitHub {
+      owner = "lhmouse";
+      repo = "mcfgthread";
+      rev = "v2.5-ga.1";
+      hash = "sha256-vQiNWMWpxrun32gyw90jGsWLFQ13f05RpNvX0FbUSug=";
+    };
+    patches = [];
+  });
   useLlvm = enableLibcxx || (gccVersion == null && crossConfig == null);
   llvmBase = if useLlvm then crossPkgs.llvmPackages_23 else null;
   llvm = if useLlvm then llvmBase // lib.optionalAttrs (libcxxSanitizers != null) {
@@ -51,7 +69,30 @@ let
           "-g"
         ];
     };
+  } // lib.optionalAttrs windows {
+    # _WIN32_WINNT=0x0601: mcfgthread/fwd.h hard-errors if this isn't defined to
+    # at least Windows 7; it's pulled in transitively via <atomic> -> gthr.h.
+    env = (old.env or { }) // {
+      CXXFLAGS = "${old.env.CXXFLAGS or ""} -D_WIN32_WINNT=0x0601";
+    };
+    # Compile against the pinned mcfgthread headers, matching the runtime
+    # mptest links and runs with (see mcfgthreads above).
+    buildInputs = (old.buildInputs or []) ++ [
+      mcfgthreads.dev
+      mcfgthreads
+    ];
+    # Static libs make mptest.exe self-contained, so wine needs no DLL search
+    # path for capnproto.
+    cmakeFlags = (old.cmakeFlags or []) ++ [
+      "-DBUILD_SHARED_LIBS=FALSE"
+    ];
   })).override (lib.optionalAttrs enableLibcxx { clangStdenv = llvm.libcxxStdenv; }
+    # Switch capnproto's cross-build to crossPkgs.stdenv (GCC) instead of the
+    # default clangStdenv. Clang with GCC's libstdc++.a causes MCF thread
+    # symbol errors (_MCF_mutex_lock_slow etc.) because clang doesn't
+    # automatically link GCC's MCF runtime. GCC knows its own runtime and
+    # links it correctly.
+    // lib.optionalAttrs windows { clangStdenv = crossPkgs.stdenv; }
     # On i686, GCC and clang handle empty structs differently, causing an
     # ABI mismatch and segfaulting in calls to functions like
     # kj::str(kj::Exception). Prevent this by compiling capnproto with the
@@ -76,6 +117,8 @@ let
 in crossPkgs.mkShell {
   buildInputs = lib.optionals (capnprotoVersion != "none") [
     capnproto
+  ] ++ lib.optionals windows [
+    mcfgthreads.dev  # put the pinned mcfgthread headers ahead of the toolchain's
   ];
   nativeBuildInputs = with pkgs; [
     autoconf
@@ -90,7 +133,15 @@ in crossPkgs.mkShell {
     clang
     valgrind
     clang-tools
-  ] ++ lib.optional (gcc != null) gcc;
+  ] ++ lib.optional (gcc != null) gcc ++ lib.optionals windows [
+    pkgs.capnproto             # native capnp + capnpc-c++ in PATH for cmake code generation
+    pkgs.wine64Packages.staging # run cross-compiled mptest.exe in ctest
+    pkgs.gcc                   # native C++ compiler for the native mpgen pre-build
+    pkgs.openssl.dev           # native capnproto cmake config: find_dependency(OpenSSL) headers
+    pkgs.openssl.out           # native capnproto cmake config: find_dependency(OpenSSL) libs
+    pkgs.zlib.dev              # native capnproto cmake config: find_dependency(ZLIB) headers
+    pkgs.zlib                  # native capnproto cmake config: find_dependency(ZLIB) libs
+  ];
 
   CC = if gcc == null then null else "${gcc}/bin/gcc";
   CXX = if gcc == null then null else "${gcc}/bin/g++";
@@ -100,4 +151,27 @@ in crossPkgs.mkShell {
 
   # Avoid "SSL certificate problem: unable to get local issuer certificate" error during git clone in ci/scripts/ci.sh
   NIX_SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
+
+  # When cross-compiling, expose native package prefixes so ci.sh can point
+  # the native mpgen pre-build's CMAKE_PREFIX_PATH at them.  CMAKE_PREFIX_PATH
+  # in the cross shell points at the Windows packages, not the native ones.
+  NATIVE_CAPNPROTO_PREFIX = if windows then "${pkgs.capnproto}" else null;
+  # OpenSSL and zlib are dependencies of the native capnproto cmake config
+  # (find_dependency calls); the native cmake build needs to find them too.
+  # FindOpenSSL.cmake needs both the dev output (headers) and out (libs).
+  NATIVE_OPENSSL_DEV = if windows then "${pkgs.openssl.dev}" else null;
+  NATIVE_OPENSSL_LIB = if windows then "${pkgs.openssl.out}" else null;
+  NATIVE_ZLIB_DEV    = if windows then "${pkgs.zlib.dev}" else null;
+  NATIVE_ZLIB_LIB    = if windows then "${pkgs.zlib}" else null;
+  # Put the pinned mcfgthread headers ahead of the 2.3.x ones the cross
+  # toolchain adds, so code built here (including the version check in the
+  # thread exit test) sees the mcfgthread version it links and runs with.
+  # Setup hooks append their -isystem flags to this variable.
+  NIX_CFLAGS_COMPILE = if windows then "-isystem ${mcfgthreads.dev}/include" else null;
+  # GCC and MCF thread runtime DLL directories needed by wine to run mptest.exe.
+  # libstdc++-6.dll and libgcc_s_seh-1.dll are in the GCC cross-compiler lib dir;
+  # libmcfgthread-2.dll is in the mcfgthreads package's bin dir.
+  WIN_RUNTIME_DLLS = if windows then
+    "${crossPkgs.buildPackages.gcc.cc.lib}/x86_64-w64-mingw32/lib:${mcfgthreads}/bin"
+    else null;
 }

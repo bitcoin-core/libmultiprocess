@@ -20,6 +20,7 @@
 #include <fcntl.h>
 #include <functional>
 #include <future>
+#include <kj/array.h>
 #include <kj/async.h>
 #include <kj/async-io.h>
 #include <kj/common.h>
@@ -40,18 +41,19 @@
 #include <mp/util.h>
 #include <mp/version.h>
 #include <optional>
-#include <poll.h>
 #include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <sys/types.h>
 #include <thread>
 #include <type_traits>
-#include <unistd.h>
 #include <unordered_set>
 #include <utility>
 #include <vector>
+
+#if defined(__MINGW32__) && __has_include(<mcfgthread/version.h>)
+#include <mcfgthread/version.h>
+#endif
 
 //! Assert that a call throws std::runtime_error with the given message.
 #define EXPECT_EXCEPTION(call, message)                                           \
@@ -574,8 +576,44 @@ KJ_TEST("Worker thread destroyed before it is initialized")
     EXPECT_EXCEPTION(foo->callFnAsync(), "IPC client method call interrupted by disconnect.");
 }
 
+//! True when built against the MCF thread runtime (mcfgthread, used by MinGW
+//! GCC with the "mcf" thread model) older than 2.4. With those versions the
+//! "Thread exiting while its connection is destroyed" test below never
+//! finishes: run under Wine with mcfgthread 2.3.2 (nixos-26.05) it hangs every
+//! time, also when run alone, and the same mptest.exe passes when only
+//! libmcfgthread-2.dll is replaced with 2.4 or 2.5. Building mcfgthread from
+//! each release tag, v2.3-ga.2 hangs and v2.4-ga.1, v2.4-ga.2 and v2.5-ga.1
+//! pass. Bisecting between them finds the fix in
+//! https://github.com/lhmouse/mcfgthread/commit/ca3396fb9c24fe065dd2f6690c0d668691e091ff
+//! ("thread: Do thread initialization and cleanup without holding loader
+//! lock"): before it, destructors of thread-local objects ran inside the
+//! Windows DLL loader lock. The test blocks the exiting thread inside its
+//! thread_local ThreadContext destructor until the main thread has destroyed
+//! the connection. This is likely the cycle traced in
+//! https://github.com/bitcoin-core/libmultiprocess/pull/368#issuecomment-6041768549:
+//! the exiting thread holds the loader lock while waiting for the event loop,
+//! and the event loop waits to join a worker thread that cannot exit without
+//! the loader lock. MSVC's runtime always runs thread_local destructors under
+//! the loader lock, so the underlying problem is libmultiprocess waiting from
+//! a thread_local destructor, which #368 fixes by moving this cleanup off the
+//! exiting thread (this test needs adapting then). Until that is merged,
+//! shell.nix pins mcfgthread 2.5 for CI, and this check is a stopgap that
+//! keeps the test from hanging for anyone building with an older mcfgthread.
+constexpr bool MCFGTHREAD_BEFORE_2_4{
+#ifdef _MCF_ABI_VERSION_MAJOR
+    _MCF_ABI_VERSION_MAJOR < 2 || (_MCF_ABI_VERSION_MAJOR == 2 && _MCF_ABI_VERSION_MINOR < 4)
+#else
+    false
+#endif
+};
+
 KJ_TEST("Thread exiting while its connection is destroyed")
 {
+    if (MCFGTHREAD_BEFORE_2_4) {
+        KJ_LOG(WARNING, "Skipping test: mcfgthread before 2.4 hangs here, see MCFGTHREAD_BEFORE_2_4");
+        return;
+    }
+
     // Regression test for a race between a thread exiting after making IPC
     // calls and its connection being destroyed on the event loop thread.
     // ~ThreadContext on the exiting thread and the SetThread disconnect
@@ -964,16 +1002,19 @@ KJ_TEST("Connection is deleted when registering the client disconnect handler th
 
     // Deleting the connection closes sockets[0], so after reading what the
     // client already sent (its bootstrap request), the peer reads EOF. If the
-    // connection leaked, poll() times out instead.
-    ssize_t n;
-    do {
-        pollfd pfd{.fd = sockets[1], .events = POLLIN, .revents = 0};
-        KJ_ASSERT(poll(&pfd, 1, /*timeout=*/10000) == 1);
-        char buf[256];
-        n = read(sockets[1], buf, sizeof(buf));
-    } while (n > 0);
-    KJ_EXPECT(n == 0);
-    close(sockets[1]);
+    // connection leaked, EOF never comes and the wait below times out.
+    std::promise<void> eof;
+    Stream peer;
+    kj::Promise<void> read_peer{nullptr};
+    loop.sync([&] {
+        peer = MakeStream(loop, sockets[1]);
+        read_peer = peer->readAllBytes().then([&](kj::Array<kj::byte>) { eof.set_value(); }).eagerlyEvaluate(nullptr);
+    });
+    KJ_EXPECT(eof.get_future().wait_for(std::chrono::seconds{30}) == std::future_status::ready);
+    loop.sync([&] {
+        read_peer = nullptr;
+        peer = nullptr;
+    });
 }
 
 KJ_TEST("Call async IPC method without thread or pool errors correctly")
@@ -1136,8 +1177,15 @@ static void SetMiscHook(EventLoop& loop, std::string_view tag, std::function<voi
 //! Return whether the file descriptor is closed.
 static bool IsClosed(SocketId fd)
 {
+#ifndef WIN32
     errno = 0;
     return fcntl(fd, F_GETFD) == -1 && errno == EBADF;
+#else
+    int type;
+    int size{sizeof(type)};
+    return getsockopt(fd, SOL_SOCKET, SO_TYPE, reinterpret_cast<char*>(&type), &size) == SOCKET_ERROR &&
+           WSAGetLastError() == WSAENOTSOCK;
+#endif
 }
 
 KJ_TEST("EventLoop::sync rethrows callback exceptions in the calling thread")
