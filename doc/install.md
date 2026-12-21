@@ -50,3 +50,22 @@ It is also possible to import CMake targets separately with:
 find_package(Libmultiprocess COMPONENTS Bin)
 find_package(Libmultiprocess COMPONENTS Lib)
 ```
+
+## CMake versions
+
+The build requires CMake 3.12 or newer, and uses the
+[policies](https://cmake.org/cmake/help/latest/manual/cmake-policies.7.html) of
+the running CMake version up to 4.3, as set by
+`cmake_minimum_required(VERSION 3.12...4.3)` in `CMakeLists.txt`. CI tests both
+ends of this range: the `olddeps` job uses CMake 3.12 and the `newdeps` job uses
+CMake 4.3. When either number changes, the matching CI config should change
+with it.
+
+When libmultiprocess is included in a parent project with `add_subdirectory()`
+and the parent has already called `cmake_minimum_required()` with version 3.12
+or newer, libmultiprocess uses the parent's policy settings instead of setting
+its own. Projects choose policy versions differently: the CMake documentation
+recommends raising the policy version as new CMake versions are tested, while
+Bitcoin Core sets its policy version to its minimum CMake version, 3.22, so its
+policy settings are the same with every CMake version it supports. Inheriting the
+parent's settings lets the parent apply one choice to its whole build.
