@@ -97,7 +97,10 @@ void PassField(Priority<1>, TypeList<LocalType*>, ServerContext& server_context,
     }
 
     InvokeContext& invoke_context = server_context;
-    Decay<LocalType> param;
+    // Value-initialize the parameter, so if it is an output parameter the
+    // method doesn't set, the client gets a default value instead of an
+    // uninitialized one.
+    Decay<LocalType> param{};
 
     MaybeReadField(std::integral_constant<bool, Accessor::in>(), TypeList<LocalType>(), invoke_context, input,
         ReadDestUpdate(param));
