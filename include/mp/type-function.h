@@ -30,8 +30,12 @@ void CustomBuildField(TypeList<std::function<FnR(FnParams...)>>,
     if (value) {
         using Interface = typename decltype(output.get())::Calls;
         using Callback = ProxyCallbackImpl<FnR, FnParams...>;
-        output.set(kj::heap<ProxyServer<Interface>>(
-            std::make_shared<Callback>(std::forward<Value>(value)), invoke_context.connection));
+        // Create the ProxyServer and store it in the output in one event loop
+        // thread call, so it is never destroyed on a worker thread.
+        invoke_context.withConnection([&](Connection& connection) {
+            output.set(kj::heap<ProxyServer<Interface>>(
+                std::make_shared<Callback>(std::forward<Value>(value)), connection));
+        });
     }
 }
 
@@ -56,8 +60,12 @@ decltype(auto) CustomReadField(TypeList<std::function<FnR(FnParams...)>> types,
 {
     if (CustomHasField(types, invoke_context, input)) {
         using Interface = typename Decay<decltype(input.get())>::Calls;
-        auto client = std::make_shared<ProxyClient<Interface>>(
-            input.get(), &invoke_context.connection, /* destroy_connection= */ false);
+        auto capability = input.get();
+        std::shared_ptr<ProxyClient<Interface>> client;
+        invoke_context.withConnection([&](Connection& connection) {
+            client = std::make_shared<ProxyClient<Interface>>(
+                std::move(capability), &connection, /* destroy_connection= */ false);
+        });
         return read_dest.construct(ProxyCallFn<decltype(client)>{std::move(client)});
     }
     return read_dest.construct();

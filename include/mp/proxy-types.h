@@ -351,7 +351,12 @@ auto PassField(Priority<1>, TypeList<LocalType&>, ServerContext& server_context,
     const auto& params = server_context.call_context.getParams();
     const auto& input = Make<StructField, Accessor>(params);
     using Interface = typename Decay<decltype(input.get())>::Calls;
-    auto param = std::make_unique<ProxyClient<Interface>>(input.get(), server_context.proxy_server.m_context.connection, false);
+    auto capability = input.get();
+    std::unique_ptr<ProxyClient<Interface>> param;
+    server_context.withConnection([&](Connection& connection) {
+        param = std::make_unique<ProxyClient<Interface>>(
+            std::move(capability), &connection, /* destroy_connection= */ false);
+    });
     fn.invoke(server_context, std::forward<Args>(args)..., *param);
 }
 
@@ -546,22 +551,21 @@ struct ServerCall
     template <typename ServerContext, typename... Args>
     decltype(auto) invoke(ServerContext& server_context, TypeList<>, Args&&... args) const
     {
-        // Release cancel_lock while executing the method, because the method
-        // can take arbitrarily long to return, and the event loop will need the
-        // lock itself in on_cancel if the call is canceled. If the call was
-        // canceled, unlocked() throws InterruptException afterwards, because
-        // there is no point continuing and trying to fill the
-        // call_context.getResults() struct. It's also important to stop
-        // executing because the connection may have been destroyed as
-        // described in https://github.com/bitcoin/bitcoin/issues/34250 and
-        // there could be invalid references to the destroyed Connection object
-        // if this continued.
-        return server_context.unlocked([&]() -> decltype(auto) {
-            return ProxyServerMethodTraits<
-                typename std::remove_reference_t<decltype(server_context.proxy_server)>::Interface,
-                typename decltype(server_context.call_context.getParams())::Reads
-            >::invoke(server_context, std::forward<Args>(args)...);
-        });
+        // If the call was canceled, throw InterruptException after the method
+        // returns, because there is no point building results that won't be
+        // sent. If the method itself threw, the InterruptException takes
+        // precedence over its exception, which could not be returned to the
+        // canceled caller anyway.
+        return TryFinally(
+            [&]() -> decltype(auto) {
+                return ProxyServerMethodTraits<
+                    typename std::remove_reference_t<decltype(server_context.proxy_server)>::Interface,
+                    typename decltype(server_context.call_context.getParams())::Reads
+                >::invoke(server_context, std::forward<Args>(args)...);
+            },
+            [&] {
+                if (server_context.request_canceled) throw InterruptException{"canceled"};
+            });
     }
 };
 
@@ -570,10 +574,7 @@ struct ServerDestroy
     template <typename ServerContext, typename... Args>
     void invoke(ServerContext& server_context, TypeList<>, Args&&... args) const
     {
-        // Release cancel_lock like ServerCall does, because invokeDestroy()
-        // waits for the event loop thread, which can be blocked on the lock in
-        // on_cancel if the call is canceled.
-        server_context.unlocked([&] { server_context.proxy_server.invokeDestroy(std::forward<Args>(args)...); });
+        server_context.proxy_server.invokeDestroy(std::forward<Args>(args)...);
     }
 };
 
@@ -741,7 +742,7 @@ void clientInvoke(ProxyClient& proxy_client, const GetRequest& get_request, Fiel
         auto request = (proxy_client.m_client.*get_request)(nullptr);
         using Request = CapRequestTraits<decltype(request)>;
         using FieldList = typename ProxyClientMethodTraits<typename ProxyClient::Interface, typename Request::Params>::Fields;
-        invoke_context.emplace(*proxy_client.m_context.connection, thread_context);
+        invoke_context.emplace(*proxy_client.m_context.connection, *proxy_client.m_context.loop, thread_context);
         IterateFields().handleChain(*invoke_context, request, FieldList(), typename FieldObjs::BuildParams{&fields}...);
         MP_LOGPLAIN(*proxy_client.m_context.loop, Log::Debug)
             << "{" << thread_context.thread_name << "} IPC client send "

@@ -15,6 +15,7 @@
 #include <any>
 #include <assert.h>
 #include <algorithm>
+#include <atomic>
 #include <condition_variable>
 #include <cstdlib>
 #include <functional>
@@ -36,16 +37,48 @@ namespace mp {
 struct ThreadContext;
 struct Listener;
 
+//! State shared by the field handlers (BuildField, ReadField, PassField and
+//! their Custom* overloads) converting the params and results of one IPC call,
+//! on the client side (ClientInvokeContext) or the server side
+//! (ServerInvokeContext).
 struct InvokeContext
 {
-    Connection& connection;
+    InvokeContext(Connection* connection, EventLoop& loop) : loop{loop}, connection{connection} {}
+
+    //! Call fn(Connection&) on the event loop thread with the connection used
+    //! by the IPC call, and return after it completes. If the call was
+    //! canceled (setCanceled() clears the connection pointer), throw
+    //! InterruptException without calling fn(), because the connection may
+    //! have been destroyed.
+    //!
+    //! Field handlers must use this to access the connection (for example to
+    //! create ProxyClient and ProxyServer objects). Server methods with an
+    //! mp.Context parameter run on a worker thread, and the event loop thread
+    //! can destroy the connection at any time while they run. fn() can still
+    //! use it safely because Connection::~Connection runs on the event loop
+    //! thread and cancels executing calls (calling setCanceled()) before
+    //! destroying anything, so the connection is alive whenever fn() starts,
+    //! and stays alive until it returns.
+    template <typename Fn>
+    void withConnection(Fn&& fn);
+
+    //! Event loop the connection runs on. Unlike the connection, this can be
+    //! used from any thread, because it outlives the IPC call.
+    EventLoop& loop;
+
+protected:
+    //! Connection used by the IPC call. Only accessed on the event loop thread,
+    //! by withConnection() and setCanceled(), because the event loop thread can
+    //! destroy the connection while a worker thread executes the call. Set to
+    //! null when the call is canceled.
+    Connection* connection;
 };
 
 struct ClientInvokeContext : InvokeContext
 {
     ThreadContext& thread_context;
-    ClientInvokeContext(Connection& conn, ThreadContext& thread_context)
-        : InvokeContext{conn}, thread_context{thread_context}
+    ClientInvokeContext(Connection& conn, EventLoop& loop, ThreadContext& thread_context)
+        : InvokeContext{&conn, loop}, thread_context{thread_context}
     {
     }
 };
@@ -58,49 +91,28 @@ struct ServerInvokeContext : InvokeContext
     ProxyServer& proxy_server;
     CallContext& call_context;
     int req;
-    //! For IPC methods that execute asynchronously, not on the event-loop
-    //! thread: lock preventing the event-loop thread from freeing the params or
-    //! results structs if the request is canceled while the worker thread is
-    //! reading params (`call_context.getParams()`) or writing results
-    //! (`call_context.getResults()`).
-    Lock* cancel_lock{nullptr};
-    //! For IPC methods that execute asynchronously, not on the event-loop
-    //! thread, this is set to true if the IPC call was canceled by the client
-    //! or canceled by a disconnection. If the call runs on the event-loop
-    //! thread, it can't be canceled. This should be accessed with cancel_lock
-    //! held if it is not null, since in the asynchronous case it is accessed
-    //! from multiple threads.
-    bool request_canceled{false};
 
+    //! This doesn't dereference proxy_server.m_context.connection, because for
+    //! asynchronous calls it runs on the worker thread, where the connection
+    //! is already destroyed if the call was canceled before the worker started
+    //! executing it.
     ServerInvokeContext(ProxyServer& proxy_server, CallContext& call_context, int req)
-        : InvokeContext{*proxy_server.m_context.connection}, proxy_server{proxy_server}, call_context{call_context}, req{req}
+        : InvokeContext{proxy_server.m_context.connection, *proxy_server.m_context.loop}, proxy_server{proxy_server}, call_context{call_context}, req{req}
     {
     }
 
-    //! Call fn() with cancel_lock released, so the event loop thread can
-    //! handle a cancellation while fn() runs, and reacquire it afterwards.
-    //!
-    //! Use this for code that can wait for the event loop thread
-    //! (EventLoop::sync(), a remote call, destroying a ProxyClient), because
-    //! the event loop thread locks cancel_lock's mutex to cancel the request,
-    //! so waiting for it with the lock held can deadlock. fn() must not access
-    //! the request's params or results structs (call_context.getParams() and
-    //! getResults()) from this thread, because the event loop thread can free
-    //! them while the lock is released.
-    //!
-    //! After reacquiring the lock, throw InterruptException if the request was
-    //! canceled, so the caller stops instead of accessing the freed structs. If
-    //! fn() itself threw, the InterruptException takes precedence over its
-    //! exception, which could not be returned to the canceled caller anyway.
-    template <typename Fn>
-    decltype(auto) unlocked(Fn&& fn)
+    //! For IPC methods that execute asynchronously, not on the event-loop
+    //! thread, this is set to true if the IPC call was canceled by the client
+    //! or canceled by a disconnection. If the call runs on the event-loop
+    //! thread, it can't be canceled. Atomic because the event loop thread sets
+    //! it while the worker thread can be reading it.
+    std::atomic<bool> request_canceled{false};
+
+    //! Mark the IPC call canceled. Must be called on the event loop thread.
+    void setCanceled()
     {
-        if (!cancel_lock) return std::forward<Fn>(fn)();
-        cancel_lock->m_lock.unlock();
-        return TryFinally(std::forward<Fn>(fn), [&] {
-            cancel_lock->m_lock.lock();
-            if (request_canceled) throw InterruptException{"canceled"};
-        });
+        request_canceled = true;
+        connection = nullptr;
     }
 };
 
@@ -653,6 +665,15 @@ public:
     //! connection is destroyed.
     CleanupList m_sync_cleanup_fns;
 };
+
+template <typename Fn>
+void InvokeContext::withConnection(Fn&& fn)
+{
+    loop.sync([&] {
+        if (!connection) throw InterruptException{"canceled"};
+        fn(*connection);
+    });
+}
 
 //! Vat id for server side of connection. Required argument to RpcSystem::bootStrap()
 //!

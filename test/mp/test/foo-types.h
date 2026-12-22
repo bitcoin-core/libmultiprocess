@@ -77,7 +77,7 @@ inline void CustomBuildMessage(InvokeContext& invoke_context,
                         const test::FooMessage& src,
                         test::messages::FooMessage::Builder&& builder)
 {
-    const auto& hook{invoke_context.connection.m_loop->testing_hook_misc};
+    const auto& hook{invoke_context.loop.testing_hook_misc};
     if (hook) hook("build FooMessage");
     builder.setMessage(src.message + " build");
 }
