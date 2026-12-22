@@ -209,6 +209,7 @@ Subsequent requests will reuse the existing thread capabilities held in `callbac
    - Stores `context.callbackThread` in its `request_threads` map (so callbacks go to the right client thread)
    - Posts the work lambda to that thread's queue via `waiter->post(invoke)`
    - Cleans up the `request_threads` entry
+3. The posted work runs on the worker thread: it converts the parameters to C++ arguments, calls the method, and writes the results, so converting large values does not block the event loop thread (see `ServerInvokeContext::cancel_lock`)
 
 ## Interface Definitions
 
