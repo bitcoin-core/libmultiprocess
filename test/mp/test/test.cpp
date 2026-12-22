@@ -17,6 +17,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <fcntl.h>
 #include <functional>
 #include <future>
@@ -100,6 +101,12 @@ public:
     std::promise<std::unique_ptr<ProxyClient<messages::FooInterface>>> client_promise;
     std::unique_ptr<ProxyClient<messages::FooInterface>> client;
     ProxyServer<messages::FooInterface>* server{nullptr};
+    Mutex running_loop_mutex;
+    std::condition_variable running_loop_cv;
+    //! Event loop, set while loop() is running. The event loop thread clears it
+    //! under running_loop_mutex before destroying the loop, so ~TestSetup can
+    //! read the loop's state while holding the mutex.
+    EventLoop* running_loop MP_GUARDED_BY(running_loop_mutex){nullptr};
     //! Thread variable should be after other struct members so the thread does
     //! not start until the other members are initialized.
     std::thread thread;
@@ -126,8 +133,15 @@ public:
                   client_disconnect = [&loop, client_connection] { loop.sync([&] { delete client_connection; }); };
               }
 
+              {
+                  const Lock lock{running_loop_mutex};
+                  running_loop = &loop;
+              }
               client_promise.set_value(std::move(client_proxy));
               loop.loop();
+              const Lock lock{running_loop_mutex};
+              running_loop = nullptr;
+              running_loop_cv.notify_all();
           }}
     {
         client = client_promise.get_future().get();
@@ -141,6 +155,20 @@ public:
         client.reset();
         KJ_EXPECT(destroyed);
 
+        {
+            Lock lock{running_loop_mutex};
+            if (!running_loop_cv.wait_for(lock.m_lock, std::chrono::seconds{10}, [&]() MP_REQUIRES(running_loop_mutex) { return !running_loop; })) {
+                const Lock loop_lock(running_loop->m_mutex);
+                const int num_refs{running_loop->m_num_refs};
+                const size_t pending_cleanups{running_loop->m_async_fns ? running_loop->m_async_fns->size() : 0};
+                // If a test assertion failed, its message has not been printed
+                // yet, because the exception is still unwinding.
+                const bool assertion_failed{std::uncaught_exceptions() > 0};
+                KJ_LOG(WARNING, "Event loop still running 10s after client was destroyed, "
+                                "something (e.g. a leaked Connection) may be holding an EventLoopRef",
+                       num_refs, pending_cleanups, assertion_failed);
+            }
+        }
         thread.join();
     }
 };
