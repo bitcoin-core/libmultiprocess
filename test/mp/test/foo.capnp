@@ -44,6 +44,10 @@ interface FooInterface $Proxy.wrap("mp::test::FooImplementation") {
     addResultParam @29 (result :Int32, b :Int32) -> (sum :Int32 $Proxy.retval);
     sumBars @30 (context :Proxy.Context, bars :List(BarInterface)) -> (result :Int32);
     passFnRef @31 (context :Proxy.Context, fn :FooFn) -> (result :Int32);
+    passExtras @32 (arg :Int32) -> (result :Int32) $Proxy.extraParam("first") $Proxy.extraParam("");
+    callCancelFnAsync @33 (context :Proxy.Context) -> () $Proxy.extraParam("stop_token") $Cxx.allowCancellation;
+    passStopToken @34 () -> (result :Bool) $Proxy.extraParam("stop_token");
+    passThrowingCancel @35 () -> () $Proxy.extraParam("token");
 }
 
 interface FooInit $Proxy.wrap("mp::test::FooInit") {

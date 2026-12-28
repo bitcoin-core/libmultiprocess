@@ -103,9 +103,9 @@ auto PassField(Priority<1>, TypeList<>, ServerContext& server_context, const Fn&
         auto& request_threads = thread_context.request_threads;
         ConnThread request_thread;
         bool inserted{false};
-        Mutex cancel_mutex;
-        Lock cancel_lock{cancel_mutex};
-        server_context.cancel_lock = &cancel_lock;
+        Mutex request_mutex;
+        Lock request_lock{request_mutex};
+        server_context.request_lock = &request_lock;
         auto setup = [&] {
             // Detect request being canceled before it executes.
             if (cancel_monitor.m_canceled) {
@@ -115,9 +115,9 @@ auto PassField(Priority<1>, TypeList<>, ServerContext& server_context, const Fn&
             // Detect request being canceled while it executes.
             assert(!cancel_monitor.m_on_cancel);
             if (loop.testing_hook_misc) loop.testing_hook_misc("set cancel callback");
-            cancel_monitor.m_on_cancel = [&loop, &server_context, &cancel_mutex, req]() {
+            cancel_monitor.m_on_cancel = [&loop, &server_context, &request_mutex, req]() {
                 MP_LOG(loop, Log::Info) << "IPC server request #" << req << " canceled while executing.";
-                // Lock cancel_mutex here to block the event loop
+                // Lock request_mutex here to block the event loop
                 // thread and prevent it from deleting the request's
                 // params and response structs while the execution
                 // thread is accessing them. Because this lock is
@@ -128,8 +128,9 @@ auto PassField(Priority<1>, TypeList<>, ServerContext& server_context, const Fn&
                 // it. So in addition to locking the mutex, the
                 // execution thread always checks request_canceled
                 // as well before accessing the structs.
-                Lock cancel_lock{cancel_mutex};
+                Lock request_lock{request_mutex};
                 server_context.request_canceled = true;
+                if (server_context.cancel_fn) server_context.cancel_fn();
             };
             // Update requests_threads map if not canceled. We know
             // the request is not canceled currently because
@@ -163,12 +164,12 @@ auto PassField(Priority<1>, TypeList<>, ServerContext& server_context, const Fn&
                 setup_exception = std::current_exception();
             }
         });
-        // From here until cancel_lock is released below, the event loop
-        // thread can block on cancel_mutex, so record the lock for the check
+        // From here until request_lock is released below, the event loop
+        // thread can block on request_mutex, so record the lock for the check
         // in EventLoop::sync(). Restore the previous value afterwards, because
         // this request can be nested inside another request on the same
         // thread.
-        Lock* const prev_request_lock{std::exchange(thread_context.request_lock, &cancel_lock)};
+        Lock* const prev_request_lock{std::exchange(thread_context.request_lock, &request_lock)};
 
         // If an entry was inserted into the request_threads map,
         // remove it after calling fn.invoke. If an entry was not
@@ -177,14 +178,14 @@ auto PassField(Priority<1>, TypeList<>, ServerContext& server_context, const Fn&
         // makes another IPC call), so avoid modifying the map.
         const bool erase_thread{inserted};
         KJ_DEFER(
-            // Release the cancel lock before calling loop->sync and
+            // Release the request lock before calling loop->sync and
             // waiting for the event loop thread, because if a
             // cancellation happened, it needs to run the on_cancel
-            // callback above. It's safe to release cancel_lock at
+            // callback above. It's safe to release request_lock at
             // this point because the fn.invoke() call below will be
             // finished and no longer accessing the params or
             // results structs.
-            cancel_lock.m_lock.unlock();
+            request_lock.m_lock.unlock();
             thread_context.request_lock = prev_request_lock;
             // Erase the request_threads entry on the event loop
             // thread with loop->sync(), so if the connection is
@@ -198,7 +199,7 @@ auto PassField(Priority<1>, TypeList<>, ServerContext& server_context, const Fn&
                 // cancellation happened. So we do not need to be
                 // notified of cancellations after this point. Also
                 // we do not want to be notified because
-                // cancel_mutex and server_context could be out of
+                // request_mutex and server_context could be out of
                 // scope when it happens.
                 cancel_monitor.m_on_cancel = nullptr;
                 auto self_dispose{kj::mv(self)};
