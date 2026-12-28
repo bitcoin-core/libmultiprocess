@@ -95,6 +95,7 @@ void EventLoopRef::reset()
 
 ProxyContext::ProxyContext(Connection* connection) : connection(connection), loop{*connection->m_loop} {}
 
+// NOLINTNEXTLINE(bugprone-unsafe-to-allow-exceptions): Follow KJ's destructor exception policy so unexpected cleanup errors can propagate.
 Connection::~Connection() noexcept(false)
 {
     // Connection destructor is always called on the event loop thread. If this

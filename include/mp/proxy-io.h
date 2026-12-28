@@ -273,6 +273,7 @@ public:
     Logger(const Logger&) = delete;
     Logger& operator=(const Logger&) = delete;
 
+    // NOLINTNEXTLINE(bugprone-unsafe-to-allow-exceptions): Legacy Log::Raise callbacks throw application exceptions here.
     ~Logger() noexcept(false)
     {
         if (enabled()) m_options.log_fn({std::move(m_buffer).str(), m_log_level});
